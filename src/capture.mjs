@@ -1,0 +1,400 @@
+// capture.mjs —— Phaser → FR 流：在渲染管线里把"这一帧画了什么"记成行
+//
+// 这是 phaser-fr 存在的理由（回放只是验收手段）。挂点不是猜的，是探针实测的
+// 结论（主仓 docs/plans/2026-11-27-multi-frontend-phaser.md「捕获挂点」一节，
+// 探针在主仓 docs/probes/phaser/capture-hooks.html）：
+//
+//   Phaser 4 = 渲染节点图（renderer.renderNodes._nodes），节点**按类型共享实例**。
+//   ─ 游戏对象层：每种对象的 renderWebGLStep(renderer, go, …) 每帧恰一次、
+//     顺序 = 显示列表、第 2 个参数就是对象 → **身份**从这里来。
+//   ─ 节点层：SubmitterQuad.run(…, go, …) **返回后**读参数里的变换节点才有
+//     当前对象的几何（节点共享实例，早读一格就整体错位、且流照样合法）。
+//   ─ 形状类（rect/…）在节点层**没有对象参数** → 靠对象层先记下"现在是谁"
+//    （上下文），节点层取用。
+//
+// 坐标：节点层读到的是**相机变换之后的屏幕坐标**，正是 FR 要的绝对坐标
+//（D4 树不进协议、D11 相机内核端结算——到协议层时相机已经结完）。
+//
+// v0 覆盖（每条都由 test/capture.html 与独立期望值对账）：
+//   clear   游戏底色（game.config.backgroundColor），每帧第一行
+//   draw    Image / Sprite：整帧纹理、无旋转；缩放与锚点按屏幕几何反推
+//   print   Text：字体尺寸 = style.fontSize × resolution，颜色 = style.color
+//   rect    Rectangle：填充走 FillRect 节点（quad）、描边走 StrokePath 节点
+//           （变换矩阵 + 对象宽高）；两者都有 = 两行，画家序
+// 不覆盖的**不静默丢**：Graphics 的 fill/stroke 路径、旋转对象、atlas 切片、
+// 文字带 tint 等都进 unsupported（带原因），验收据此判 FAIL。
+//
+// 确定性：本文件只管"一帧里画了什么"；帧步长与帧边界由驱动器用已验证的
+// 虚拟时钟配方控制，见 stepper.mjs。s_crc 固定记 0（浏览器侧没有 Lua 堆——
+// 如实说明，不是假装算过）；d_crc 是真算的。
+
+import { renderLine, crc32, TBL_SHA256 } from "./codec.mjs";
+import { dumpText } from "./session.mjs";
+
+/** 节点层要包的"绘制提交"节点（存在才包）。SubmitterQuad / FillRect / StrokePath
+ *  出行；其余只为登记"画了但 v0 不支持"——不包就会静默丢行。
+ *  （FillCamera 实测只在相机设了底色时才 run；透明底色下不调。） */
+const DRAW_NODES = ["SubmitterQuad", "FillRect", "StrokePath", "FillPath",
+  "FillTri", "DrawLine", "FillCamera"];
+
+export class Capture {
+  /**
+   * @param game     Phaser.Game
+   * @param session  {width, height, sha, loglvl, seed} 会话头字段（都可省）
+   */
+  constructor(game, session = {}) {
+    this.game = game;
+    this.session = {
+      width: session.width || game.config.width,
+      height: session.height || game.config.height,
+      sha: session.sha || TBL_SHA256,
+      loglvl: session.loglvl || "base",
+      seed: session.seed === undefined ? 0 : session.seed,
+      prec: "full", delta: false, entries: [],
+    };
+    this.assets = new Map();      // 纹理/字体键 → 流内资产号（同一来源复用同号）
+    this.assetRows = [];          // 资产行 {op, fields}（toText 时并进首帧）
+    this.frames = [];             // [{kind:"frame", no, rows:[{op, fields}]}]
+    this.rows = [];               // 当前帧的 {op, fields}
+    this.frameNo = -1;            // < 0 = 未在录
+    this.unsupported = new Set();
+    this.nodeCalls = {};          // 节点名 → 调用次数（诊断）
+    this._inStroke = 0;           // >0 = 正在 StrokePath.run 内部（其 DrawLine 子调用归它）
+    this._installed = false;
+    this._assetsEmitted = false;
+    this._bg = null;
+  }
+
+  /** 装钩子。须在渲染节点建好之后、首帧渲染之前调（与探针同样的时机）。 */
+  install() {
+    if (this._installed) return;
+    this._installed = true;
+    this._bg = bgColorOf(this.game);     // 解析不了就在这里炸，不出错行
+    Capture._active = this;
+    this._wrapGameObjects();
+    this._wrapNodes();
+  }
+
+  /** 卸钩子（同一页面要再跑第二个实例时用）。 */
+  uninstall() {
+    Capture._active = null;
+    this._installed = false;
+  }
+
+  // ---- 游戏对象层：设"当前对象"上下文 ----
+
+  /** 包显示列表上每种对象原型链里定义 renderWebGLStep 的那一层。幂等；
+   *  每帧开头再扫一遍，把运行期新加入的对象类型也包上。 */
+  _wrapGameObjects() {
+    const wrapProto = (o) => {
+      let p = Object.getPrototypeOf(o);
+      while (p && p !== Object.prototype) {
+        if (Object.prototype.hasOwnProperty.call(p, "renderWebGLStep")) {
+          if (!Capture._wrapped.has(p)) {
+            Capture._wrapped.add(p);
+            const orig = p.renderWebGLStep;
+            p.renderWebGLStep = function (...args) {
+              const prev = Capture._cur;
+              Capture._cur = this;
+              try { return orig.apply(this, args); }
+              finally { Capture._cur = prev; }
+            };
+          }
+          return;                    // 只包定义它的那一层原型
+        }
+        p = Object.getPrototypeOf(p);
+      }
+    };
+    const walk = (o) => {             // 递归进容器：子对象也在这张显示列表上
+      wrapProto(o);
+      if (Array.isArray(o.list)) o.list.forEach(walk);
+    };
+    for (const sc of this.game.scene.getScenes(true)) {
+      (sc.children.list || []).forEach(walk);
+    }
+  }
+
+  // ---- 节点层：run 返回后读几何，产行 ----
+
+  _wrapNodes() {
+    const nodes = this.game.renderer.renderNodes
+      && this.game.renderer.renderNodes._nodes;
+    if (!nodes) throw new Error("渲染节点图不存在（需要 WebGL 渲染器）");
+    for (const name of DRAW_NODES) {
+      const inst = nodes[name];
+      if (!inst || typeof inst.run !== "function") continue;
+      const p = Object.getPrototypeOf(inst);
+      if (Capture._wrappedNodes.has(p)) continue;
+      Capture._wrappedNodes.add(p);
+      const orig = p.run;
+      // 走静态 _active 派发：原型是 Phaser 类共享的，同一页面先后跑两个
+      // 实例时不能把钩子绑死在第一个上。
+      p.run = function (...args) {
+        const c = Capture._active;
+        // StrokePath 内部会同步调 DrawLine 画每条边（实测：矩形 = 4 次）；
+        // 这些子调用归 StrokePath 统一出（或统一登记），不各自计一行。
+        if (c && name === "StrokePath") c._inStroke++;
+        let r;
+        try { r = orig.apply(this, args); }
+        finally { if (c && name === "StrokePath") c._inStroke--; }
+        if (c) c._onNode(name, args);   // 返回后：此刻变换节点才是当前对象的
+        return r;
+      };
+    }
+  }
+
+  _onNode(name, args) {
+    if (this.frameNo < 0) return;                    // 还没开始录
+    this.nodeCalls[name] = (this.nodeCalls[name] || 0) + 1;
+    if (name === "DrawLine" && this._inStroke) return;   // StrokePath 的子调用
+    const go = args.find((a) => a && typeof a === "object"
+      && typeof a.type === "string") || Capture._cur;
+    if (!go) { this.unsupported.add(name + ":无对象身份"); return; }
+    try {
+      if (name === "StrokePath") {
+        if (go.type !== "Rectangle") throw new Error("形状未支持");
+        if (!go.isStroked) throw new Error("StrokePath 但对象未描边");
+        this._rowRectStroke(go, args);
+        return;
+      }
+      if (name !== "SubmitterQuad" && name !== "FillRect") {
+        throw new Error("节点 " + name + " 未支持");
+      }
+      // 几何：取参数里带 quad 的那个节点（run 返回后读才对）
+      const withQuad = args.filter((a) => a && a.quad);
+      const quad = withQuad.length ? withQuad[withQuad.length - 1].quad : null;
+      if (!quad) throw new Error("无几何");
+      // 实测角序：左上 → 左下 → 右下 → 右上
+      const LT = [quad[0], quad[1]], RB = [quad[4], quad[5]];
+      // 轴对齐才成立（对象/父容器/相机任一处有旋转都到这里）
+      if (Math.abs(quad[2] - quad[0]) > 1e-6 || Math.abs(quad[7] - quad[1]) > 1e-6) {
+        throw new Error("旋转未支持");
+      }
+      if (name === "SubmitterQuad") {
+        if (go.type === "Text") this._rowText(go, LT, RB);
+        else this._rowImage(go, LT, RB);
+      } else {
+        this._rowRectFill(go, LT, RB);
+      }
+    } catch (e) {
+      this.unsupported.add(go.type + ":" + (e && e.message || e));
+    }
+  }
+
+  /** 带纹理对象 → draw 行。锚点语义：FR 的 (x,y) 是图上 (ox,oy) 落的点；
+   *  Phaser 的 (x,y) 恰好也是这个点（原点即锚点），到屏幕层表现为
+   *  锚点 = 屏幕左上角 + 原点 × 有效缩放（有效缩放含相机 zoom）。 */
+  _rowImage(go, LT, RB) {
+    const tex = this._assetOf(go);
+    const { fw, fh } = frameSize(go);
+    const sx = (RB[0] - LT[0]) / fw, sy = (RB[1] - LT[1]) / fh;
+    const ox = (go.originX ?? 0) * fw, oy = (go.originY ?? 0) * fh;
+    this.rows.push({ op: "draw", fields: {
+      tex, quad: 0, x: LT[0] + ox * sx, y: LT[1] + oy * sy, rot: 0,
+      sx, sy, ox, oy, color: tintOf(go),
+    } });
+  }
+
+  /** Text → print 行（左上角 = LT + 原点 × 缩放）。 */
+  _rowText(go, LT, RB) {
+    if (go.tintTopLeft !== undefined && go.tintTopLeft !== 0xffffff) {
+      throw new Error("文字带 tint 未支持");
+    }
+    const font = this._fontOf(go);
+    const { fw, fh } = frameSize(go);
+    const sx = (RB[0] - LT[0]) / fw, sy = (RB[1] - LT[1]) / fh;
+    const ox = (go.originX ?? 0) * fw, oy = (go.originY ?? 0) * fh;
+    this.rows.push({ op: "print", fields: {
+      font, text: go.text, x: LT[0] + ox * sx, y: LT[1] + oy * sy, rot: 0,
+      sx, sy, color: cssColor(go.style.color),
+    } });
+  }
+
+  /** 填充的 Rectangle → rect 行（只认 Rectangle：它就是 FR 的 rect）。
+   *  坐标用**节点层读到的屏幕矩形**（相机已结算）——不用对象自身的 x/y：
+   *  那是世界坐标，相机一滚就错。 */
+  _rowRectFill(go, LT, RB) {
+    if (go.type !== "Rectangle") throw new Error("形状未支持");
+    if (!go.isFilled) throw new Error("FillRect 但对象未填充");
+    this.rows.push({ op: "rect", fields: {
+      mode: 0, x: LT[0], y: LT[1], w: RB[0] - LT[0], h: RB[1] - LT[1],
+      rx: 0, ry: 0, width: go.lineWidth || 1, color: fillOf(go),
+    } });
+  }
+
+  /** 描边的 Rectangle → rect 行。几何来自 StrokePath 参数里的**变换节点**
+   *  （args[1].matrix = [a,b,c,d,tx,ty]，实测 tx/ty 是形状的屏幕中心、a/d 是
+   *  含相机 zoom 的有效缩放）+ 对象自身宽高。该节点的 quad 是**上一个对象**
+   *  的（过期），不能用；b/c 非零 = 旋转，v0 不做。线宽取 args[3]（实际画的）。 */
+  _rowRectStroke(go, args) {
+    const tn = args.find((a) => a && a.matrix);
+    const m = tn && tn.matrix;
+    if (!m || m.length < 6) throw new Error("描边无变换矩阵");
+    if (Math.abs(m[1]) > 1e-6 || Math.abs(m[2]) > 1e-6) throw new Error("旋转未支持");
+    const a = m[0], d = m[3];
+    if (!(Math.abs(a) > 0 && Math.abs(d) > 0)) throw new Error("描边缩放为零");
+    const w = go.width * Math.abs(a), h = go.height * Math.abs(d);
+    const lw = typeof args[3] === "number" && args[3] > 0 ? args[3] : (go.lineWidth || 1);
+    this.rows.push({ op: "rect", fields: {
+      mode: 1, x: m[4] - w / 2, y: m[5] - h / 2, w, h,
+      rx: 0, ry: 0, width: lw, color: strokeOf(go),
+    } });
+  }
+
+  /** 纹理 → 流内资产号（同源复用）。只认覆盖整张源图的帧（atlas 切片要
+   *  quad 资产，v0 不做——如实拒绝，不拿切片尺寸冒充整图）。 */
+  _assetOf(go) {
+    const key = go.frame ? go.frame.texture.key : (go.texture && go.texture.key);
+    if (!key) throw new Error("无纹理键");
+    const tex = this.game.textures.get(key);
+    const src = tex && tex.source && tex.source[0];
+    const fr = go.frame;
+    if (!src || !fr) throw new Error("无源图");
+    if (fr.x !== 0 || fr.y !== 0 || fr.width !== src.width || fr.height !== src.height) {
+      throw new Error("atlas 切片未支持");
+    }
+    let id = this.assets.get(key);
+    if (id) return id;
+    id = this.assets.size + 1;
+    this.assets.set(key, id);
+    // 载荷：v0 不取真字节（浏览器里读回 ImageBitmap 像素是另一件事）；
+    // 记一个 1 字节占位，尺寸是真的——回放器按声明尺寸合成纹理。
+    this.assetRows.push({ op: "asset", fields: {
+      kind: 0, id, w: src.width, h: src.height, data: new Uint8Array([0]),
+    } });
+    return id;
+  }
+
+  /** 文字样式 → 字体资产号。size = 字号 × resolution：Phaser 按 size×resolution
+   *  渲染字到纹理再缩小画，FR 的字体尺寸应是渲染时的像素字号。 */
+  _fontOf(go) {
+    const st = go.style;
+    const px = parseFloat(st.fontSize);
+    if (!(px > 0)) throw new Error("字号非法 " + st.fontSize);
+    const res = go.resolution || 1;
+    const key = [st.fontFamily, px, st.fontStyle, res].join("|");
+    let id = this.assets.get("font:" + key);
+    if (id) return id;
+    id = this.assets.size + 1;
+    this.assets.set("font:" + key, id);
+    this.assetRows.push({ op: "asset", fields: {
+      kind: 3, id, size: px * res, data: new Uint8Array([0]),
+    } });
+    return id;
+  }
+
+  // ---- 帧边界（由驱动器调）----
+
+  beginFrame(no) {
+    this.frameNo = no;
+    this.rows = [];
+    this._wrapGameObjects();                        // 幂等：收运行期新类型
+    this.rows.push({ op: "clear", fields: { color: this._bg } });
+  }
+
+  /** 结束一帧，返回该帧（dt / 绘制行 / s_crc / d_crc）。 */
+  endFrame(dt) {
+    const drawn = this.rows;
+    // s_crc：FR 里是"注册状态根子图"的 CRC（LÖVE 侧遍历 Lua 堆）。浏览器侧
+    // 没有 Lua 堆，v0 **固定记 0**——如实说明，不是假装算过。d_crc 是真算的。
+    const d = crc32(drawn.map(({ op, fields }) => renderLine(op, fields)).join("\n"));
+    const frame = { kind: "frame", no: this.frameNo, rows: [
+      { op: "dt", fields: { val: dt } }, ...drawn,
+      { op: "s_crc", fields: { crc: 0 } }, { op: "d_crc", fields: { crc: d } },
+    ] };
+    this.frames.push(frame);
+    this.frameNo = -1;
+    return frame;
+  }
+
+  /** 整个会话 → canonical 文本（资产行并进首帧 dt 之后；幂等）。 */
+  toText() {
+    if (!this._assetsEmitted && this.frames.length) {
+      this.frames[0].rows.splice(1, 0, ...this.assetRows);
+      this._assetsEmitted = true;
+    }
+    return dumpText({ ...this.session, entries: this.frames });
+  }
+}
+
+// 类级状态：钩子里拿不到实例（原型是共享的），同一时刻只有一个捕获在跑
+Capture._cur = null;
+Capture._active = null;
+Capture._wrapped = new Set();         // 已包的游戏对象原型
+Capture._wrappedNodes = new Set();    // 已包的节点原型
+
+/** 对象的帧尺寸（纹理像素，未缩放）。 */
+function frameSize(go) {
+  const fw = go.frame ? go.frame.width : go.width;
+  const fh = go.frame ? go.frame.height : go.height;
+  if (!(fw > 0 && fh > 0)) throw new Error("帧尺寸非正 " + fw + "x" + fh);
+  return { fw, fh };
+}
+
+/** 游戏底色 → RGBA8。 */
+function bgColorOf(game) {
+  const v = game.config.backgroundColor;
+  const c = toRGBA(v);
+  if (!c) throw new Error("无法解析游戏底色: " + JSON.stringify(v));
+  return c;
+}
+
+/** 颜色值 → RGBA8；认 0xRRGGBB 数字、"#"十六进制串、Phaser Color 对象
+ *  （r/g/b/a 或 red/green/blue/alpha，四个都是 0–255——实测 Phaser 4 如此，
+ *  不是 3.x 记忆里的 alpha 0–1）。 */
+function toRGBA(v) {
+  if (typeof v === "number" && Number.isFinite(v)) {
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255, 255];
+  }
+  if (typeof v === "string") {
+    const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(v.trim());
+    if (!m) return null;
+    let h = m[1];
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    const n = parseInt(h, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255, 255];
+  }
+  if (v && typeof v === "object") {
+    const k = ("r" in v && "g" in v && "b" in v) ? ["r", "g", "b", "a"]
+      : ("red" in v && "green" in v && "blue" in v) ? ["red", "green", "blue", "alpha"] : null;
+    if (!k) return null;
+    const a = v[k[3]];
+    return [Math.round(v[k[0]]), Math.round(v[k[1]]), Math.round(v[k[2]]),
+      a === undefined ? 255 : Math.round(a)];
+  }
+  return null;
+}
+
+function alphaOf(go) {
+  return Math.round((go.alpha === undefined ? 1 : go.alpha) * 255);
+}
+
+/** tint → RGBA8。Phaser 的 tint 是 0xRRGGBB，白 = 不染色。 */
+function tintOf(go) {
+  const t = go.tintTopLeft;
+  if (t === undefined || t === 0xffffff) return [255, 255, 255, alphaOf(go)];
+  return [(t >> 16) & 255, (t >> 8) & 255, t & 255, alphaOf(go)];
+}
+
+/** 文字颜色（style.color，CSS 串或数字）→ RGBA8。 */
+function cssColor(v) {
+  const c = toRGBA(v);
+  if (!c) throw new Error("无法解析文字颜色 " + JSON.stringify(v));
+  return c;
+}
+
+/** 形状填充色 → RGBA8。 */
+function fillOf(go) {
+  const c = go.fillColor;
+  if (c === undefined) return [255, 255, 255, 255];
+  const a = go.fillAlpha === undefined ? 1 : go.fillAlpha;
+  return [(c >> 16) & 255, (c >> 8) & 255, c & 255, Math.round(a * 255)];
+}
+
+/** 形状描边色 → RGBA8。 */
+function strokeOf(go) {
+  const c = go.strokeColor;
+  if (c === undefined) return [255, 255, 255, 255];
+  const a = go.strokeAlpha === undefined ? 1 : go.strokeAlpha;
+  return [(c >> 16) & 255, (c >> 8) & 255, c & 255, Math.round(a * 255)];
+}

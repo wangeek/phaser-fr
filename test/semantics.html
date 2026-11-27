@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>phaser-fr 回放语义验收</title>
+<body>
+<script>
+// 先装"把问题送出去"的钩子，再加载模块（模块顶层一失败页面会静默死掉）。
+(function () {
+  const send = (k, m) => fetch("/log", { method: "POST", body: "[" + k + "] " + m })
+    .catch(() => {});
+  window.addEventListener("error", (e) => send("error",
+    (e.message || "") + " @" + (e.filename || "?") + ":" + (e.lineno || "?")), true);
+  window.addEventListener("unhandledrejection", (e) => send("rejection",
+    String(e.reason && e.reason.stack || e.reason)), true);
+})();
+</script>
+<script src="/phaser.min.js"></script>
+<script type="module">
+// 回放**语义**验收。与 replay.html 分工：
+//   replay.html   验"每一行都被处理了、顺序对"——它看不见画错的情况
+//   本页          验"Phaser 对象上的实际状态 == 流里写的"
+// 每个用例 = 一条手搭的小流 + 对回放层里对象的独立断言。
+// 期望值从流的字段直接算，不从回放器的实现里抄（否则是自己证明自己）。
+import { parseText } from "/src/session.mjs";
+import { Replayer } from "/src/replay.mjs";
+import { crc32 } from "/src/codec.mjs";
+
+// —— Phaser 4 的 Graphics 命令缓冲是**扁平数组**（操作码 + 定长参数），
+//    不是 3.x 那种带 .name 的对象。操作码取自源码里的枚举：
+//    ARC:0 BEGIN_PATH:1 CLOSE_PATH:2 FILL_RECT:3 LINE_TO:4 MOVE_TO:5
+//    LINE_STYLE:6 FILL_STYLE:7 FILL_PATH:8 STROKE_PATH:9 FILL_TRIANGLE:10
+//    STROKE_TRIANGLE:11 SAVE:14 RESTORE:15 TRANSLATE:16 SCALE:17 ROTATE:18
+// 各操作码的参数个数按各 API 的签名数：
+//   ARC(x,y,radius,startAngle,endAngle,anticlockwise)=6
+//   LINE_STYLE(width,color,alpha)=3  FILL_STYLE(color,alpha)=2
+//   FILL_RECT(x,y,w,h)=4  LINE_TO/MOVE_TO=2  FILL/STROKE_TRIANGLE=6
+//   TRANSLATE=2 SCALE=2 ROTATE=1  其余 0
+// （先前把 ARC 记成 5 个参数，前面一串命令被解歪——表必须完整。）
+const CMD = { ARC: 0, BEGIN_PATH: 1, CLOSE_PATH: 2, FILL_RECT: 3, LINE_TO: 4,
+  MOVE_TO: 5, LINE_STYLE: 6, FILL_STYLE: 7, FILL_PATH: 8, STROKE_PATH: 9,
+  FILL_TRIANGLE: 10, STROKE_TRIANGLE: 11, SAVE: 14, RESTORE: 15,
+  TRANSLATE: 16, SCALE: 17, ROTATE: 18 };
+const ARGC = { 0: 6, 1: 0, 2: 0, 3: 4, 4: 2, 5: 2, 6: 3, 7: 2, 8: 0, 9: 0,
+  10: 6, 11: 6, 14: 0, 15: 0, 16: 2, 17: 2, 18: 1 };
+
+/** 扁平命令数组 → [{op, args}]（未知操作码原样保留 args=[] 并停止解析）。 */
+function decodeCommands(buf) {
+  const out = [];
+  let i = 0;
+  while (i < buf.length) {
+    const op = buf[i];
+    const n = ARGC[op];
+    if (n === undefined) { out.push({ op, args: buf.slice(i + 1), unknown: true }); break; }
+    out.push({ op, args: buf.slice(i + 1, i + 1 + n) });
+    i += 1 + n;
+  }
+  return out;
+}
+
+const SHA = "0".repeat(64);
+const eq = (a, b) => Math.abs(a - b) < 1e-6;
+const IMG8x4 = "asset image 1 8 4 00";
+const cases = [];
+const t = (name, note, rows, check) => cases.push({ name, note, rows, check });
+
+// —— 坐标语义：FR 的 (x,y) 是锚点，图上 (ox,oy) 落在锚点上 ——
+t("draw 整图", "矩形应为 8,19 8x4（锚点 10,20，ox=2 oy=1）", [
+  IMG8x4,
+  "draw 1 0 10.000000 20.000000 0.000000 1.000000 1.000000 2.000000 1.000000 255 255 255 255",
+], (L) => { const b = L.list[0].getBounds();
+  return eq(b.x, 8) && eq(b.y, 19) && eq(b.width, 8) && eq(b.height, 4); });
+
+t("draw 缩放", "矩形应为 10,20 16x12（锚点在左上角，sx=2 sy=3）", [
+  IMG8x4,
+  "draw 1 0 10.000000 20.000000 0.000000 2.000000 3.000000 0.000000 0.000000 255 255 255 255",
+], (L) => { const b = L.list[0].getBounds();
+  return eq(b.x, 10) && eq(b.y, 20) && eq(b.width, 16) && eq(b.height, 12); });
+
+t("draw quad 切片",
+  // 算术：切片左上角在纹理 (4,2)；LÖVE 的 ox/oy 相对**切片**左上角计，
+  // ox=0 oy=0 → 切片左上角落在锚点 (100,50) → 矩形 100,50 4x2。
+  // （先前我写成 96,49——那是把切片在整图里的偏移又减了一次，错。）
+  "矩形应为 100,50 4x2（锚点即切片左上角），原点 0/0", [
+  "asset image 1 16 16 00",
+  "asset quad 3 4.000000 2.000000 4.000000 2.000000 16.000000 16.000000",
+  "draw 1 3 100.000000 50.000000 0.000000 1.000000 1.000000 0.000000 0.000000 255 255 255 255",
+], (L) => { const o = L.list[0]; const b = o.getBounds();
+  const r1 = (x) => +x.toFixed(4);
+  return (eq(b.x, 100) && eq(b.y, 50) && eq(b.width, 4) && eq(b.height, 2)
+    && eq(o.originX, 0) && eq(o.originY, 0)) || { ok: false,
+    actual: `矩形 ${r1(b.x)},${r1(b.y)} ${r1(b.width)}x${r1(b.height)}`
+      + ` 原点 ${r1(o.originX)}/${r1(o.originY)}` }; });
+
+t("draw quad 切片 + 锚点偏移",
+  // 算术：切片 4x2，ox=1 oy=1 → 切片内 (1,1) 落在 (100,50)
+  // → 矩形左上角 (100−1·1, 50−1·1) = (99,49)；原点比例 1/4、1/2。
+  "矩形应为 99,49 4x2，原点 0.25/0.5", [
+  "asset image 1 16 16 00",
+  "asset quad 3 4.000000 2.000000 4.000000 2.000000 16.000000 16.000000",
+  "draw 1 3 100.000000 50.000000 0.000000 1.000000 1.000000 1.000000 1.000000 255 255 255 255",
+], (L) => { const o = L.list[0]; const b = o.getBounds();
+  const r1 = (x) => +x.toFixed(4);
+  return (eq(b.x, 99) && eq(b.y, 49) && eq(b.width, 4) && eq(b.height, 2)
+    && eq(o.originX, 0.25) && eq(o.originY, 0.5)) || { ok: false,
+    actual: `矩形 ${r1(b.x)},${r1(b.y)} ${r1(b.width)}x${r1(b.height)}`
+      + ` 原点 ${r1(o.originX)}/${r1(o.originY)}` }; });
+
+t("draw 颜色", "tint 应为 0xff0080", [
+  IMG8x4,
+  "draw 1 0 10.000000 20.000000 0.000000 1.000000 1.000000 0.000000 0.000000 255 0 128 255",
+], (L) => L.list[0].tintTopLeft === 0xff0080);
+
+// —— 形状 ——
+t("rect 填充", "矩形应为 30,40 50x20（左上角在 x,y）", [
+  "rect 0 30.000000 40.000000 50.000000 20.000000 0.000000 0.000000 1.000000 255 0 0 255",
+], (L) => { const b = L.list[0].getBounds();
+  return eq(b.x, 30) && eq(b.y, 40) && eq(b.width, 50) && eq(b.height, 20); });
+
+t("rect 描边线宽", "应有 lineWidth=3 的命令", [
+  "rect 1 30.000000 40.000000 50.000000 20.000000 0.000000 0.000000 3.000000 0 255 0 255",
+], (L) => { const cmds = decodeCommands(L.list[0].commandBuffer);
+  const hit = cmds.some((c) => c.op === CMD.LINE_STYLE && c.args[0] === 3);
+  return hit || { ok: false,
+    actual: "命令：" + cmds.map((c) => `${c.op}(${c.args.join(",")})`).join(" ") }; });
+
+t("line 折线", "线宽 2；moveTo(10,10)；lineTo (50,60) (90,10)", [
+  "line 3 10.000000 10.000000 50.000000 60.000000 90.000000 10.000000 2.000000 255 255 255 255",
+], (L) => { const cmds = decodeCommands(L.list[0].commandBuffer);
+  // 注意缓冲开头有 Phaser 自动加的默认 LINE_STYLE(1,0,0)/FILL_STYLE(0,0)，
+  // 所以不能 find 第一条——要问"线宽 2 的那条在不在"，这才是流里写的事实。
+  const ls2 = cmds.some((c) => c.op === CMD.LINE_STYLE && c.args[0] === 2);
+  const mv = cmds.find((c) => c.op === CMD.MOVE_TO);
+  const pts = cmds.filter((c) => c.op === CMD.LINE_TO).map((c) => c.args);
+  const ok = ls2 && !!mv && mv.args[0] === 10 && mv.args[1] === 10
+    && pts.length === 2 && pts[0][0] === 50 && pts[0][1] === 60
+    && pts[1][0] === 90 && pts[1][1] === 10;
+  return ok || { ok: false,
+    actual: cmds.map((c) => `${c.op}(${c.args.join(",")})`).join(" ").slice(0, 400) }; });
+
+// —— 状态语义：rt 是状态，不是一次绘制 ——
+t("scissor 如实登记为未生效",
+  // v0 不支持裁剪（Phaser 4 WebGL 下对象级 setMask 是空操作）。
+  // 这里断言的不是"裁剪生效"，而是"**没有假装生效**"：行被处理、且进了 unsupported。
+  "scissor 行被处理，且登记为未生效；对象不带遮罩", [
+  "scissor 50.000000 50.000000 200.000000 100.000000",
+  "rect 0 0.000000 0.000000 10.000000 10.000000 0.000000 0.000000 1.000000 255 0 0 255",
+], (L, r) => (r.executed.length === 2
+  && r.unsupported.has("scissor:裁剪未生效（Phaser 4 WebGL 限制）")
+  && !L.list[0].mask)
+  || { ok: false, actual: `executed=${r.executed.length} unsupported=${[...r.unsupported]}` });
+
+t("scissor 关闭哨兵不登记为缺口", "全负值 scissor 只是状态复位，不该进 unsupported", [
+  "rect 0 0.000000 0.000000 10.000000 10.000000 0.000000 0.000000 1.000000 255 0 0 255",
+  "scissor -1.000000 -1.000000 -1.000000 -1.000000",
+], (L, r) => (r.executed.length === 2 && r.unsupported.size === 0)
+  || { ok: false, actual: `unsupported=${[...r.unsupported]}` });
+
+t("rt N 期间不进屏幕层", "屏幕层应为空（两行都画进画布）", [
+  "asset canvas 2 16 16",
+  "rt 2",
+  "clear 0 0 255 255",
+  "rect 0 0.000000 0.000000 4.000000 4.000000 0.000000 0.000000 1.000000 255 0 0 255",
+  "rt 0",
+], (L) => L.list.length === 0);
+
+function stream(rows) {
+  return ["frb1 640 480 " + SHA + " base 1", "frame 0", "dt 0.016667",
+    ...rows, "s_crc 0", "d_crc " + crc32(rows.join("\n"))].join("\n") + "\n";
+}
+
+class S extends Phaser.Scene {
+  constructor() { super("s"); }
+  create() {
+    runAll(this).then(finish).catch((e) => finish({ error: String(e && e.stack || e) }));
+  }
+}
+
+async function runAll(scene) {
+  const out = { results: [], bad: 0, verdict: "FAIL" };
+  for (const c of cases) {
+    try {
+      const r = new Replayer(parseText(stream(c.rows)), scene);
+      r.replay(0);
+      // check 可返回 {ok, actual}：失败时把"实际是什么"带出来，免得靠猜
+      const v = c.check(r._layer, r);
+      const ok = v === true || (v && v.ok === true);
+      r.destroy();
+      if (!ok) out.bad++;
+      out.results.push({ name: c.name, note: c.note, ok,
+        actual: v && typeof v === "object" ? v.actual : undefined });
+    } catch (e) {
+      out.bad++;
+      out.results.push({ name: c.name, note: c.note, ok: false,
+        error: String(e && e.message || e) });
+    }
+  }
+  out.verdict = out.bad === 0 ? "PASS" : "FAIL";
+  return out;
+}
+
+async function finish(out) {
+  await fetch("/report", { method: "POST", body: JSON.stringify(out) });
+  await fetch("/done", { method: "POST" });
+}
+
+new Phaser.Game({ type: Phaser.WEBGL, width: 640, height: 480,
+  parent: document.body, scene: [S] });
+</script>
+</body>
+</html>

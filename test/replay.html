@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>phaser-fr 回放验收</title>
+<body>
+<script>
+// 先装"把问题送出去"的钩子，再加载任何模块：模块顶层的 await 一失败，
+// 页面就静默死掉，驱动端只能看到"没回报"。
+(function () {
+  const send = (kind, msg) => fetch("/log", {
+    method: "POST", body: "[" + kind + "] " + msg }).catch(() => {});
+  window.addEventListener("error", (e) => send("error",
+    (e.message || "") + " @ " + (e.filename || "?") + ":" + (e.lineno || "?")), true);
+  window.addEventListener("unhandledrejection", (e) => send("rejection",
+    String(e.reason && e.reason.stack || e.reason)), true);
+  const origErr = console.error.bind(console);
+  console.error = function () {
+    send("console.error", Array.prototype.map.call(arguments, String).join(" "));
+    origErr.apply(null, arguments);
+  };
+})();
+</script>
+<script src="/phaser.min.js"></script>
+<script type="module">
+// 回放器验收页（由 test/run.mjs 用无头浏览器打开）。
+//
+// 验的不是"画面好看"，而是**回放执行的行与流的绘制行逐行一致**：
+//   J1 每帧：Replayer.executed（实际画了的行原文）== 流该帧的绘制行（逐行、按序）
+//   J2 每帧：这些行的 CRC == 流里的 d_crc（流自带的判据）
+//   J3 没有落进 unsupported 的桶（落了 = 有 op 没实现）
+//   J4 坐标语义：draw 的锚点（ox/oy）换算到 Phaser 中心后，屏幕有效矩形 == 按 FR 语义算的
+import { parseText, recomputeDCrc, endOf, drawRows } from "/src/session.mjs";
+import { Replayer } from "/src/replay.mjs";
+import { crc32 } from "/src/codec.mjs";
+
+const q = new URLSearchParams(location.search);
+const FR = await (await fetch(q.get("fr") || "/test/golden/l0_session.fr")).text();
+const session = parseText(FR);
+const frames = session.entries.filter((e) => e.kind === "frame");
+
+function near(a, b) { return Math.abs(a - b) < 0.01; }
+
+class S extends Phaser.Scene {
+  constructor() { super("s"); }
+  create() {
+    // Phaser 调 create() 不会等 Promise，所以它本身不能是 async；
+    // 收尾要发的两个请求放进独立的 async 函数，这里不 await。
+    runChecks(this).then((out) => finish(out)).catch((e) => finish({ error: String(e && e.stack || e) }));
+  }
+}
+
+async function runChecks(scene) {
+  const rep = new Replayer(session, scene);
+  const out = { frames: [], bad: 0, unsupported: [], knownGaps: [], unexpected: [],
+    geo: null, verdict: "FAIL" };
+  for (const f of frames) {
+    rep.replay(f.no);
+    const want = drawRows(f);                 // 流里这一帧应画的行
+    const got = rep.executed;                 // 回放器实际画了的行
+    const same = got.length === want.length
+      && got.every((l, i) => l === want[i]);
+    const d1 = endOf(f).d_crc, d2 = recomputeDCrc(f);
+    const ok = same && d1 === d2;
+    if (!ok) out.bad++;
+    out.frames.push({
+      no: f.no, ok, executed: got.length, expected: want.length,
+      firstDiff: same ? null : firstDiff(want, got),
+      d_crc: d1, recalc: d2,
+    });
+  }
+  out.unsupported = [...rep.unsupported];
+  rep.destroy();
+  out.geo = checkAnchor(scene, session.sha);
+  // 已知缺口单独归类：scissor 裁剪在 v0 不生效（Phaser 4 WebGL 限制）。
+  // 流用到它时**仍然判 FAIL**——"已知"不等于"放行"，否则这个缺口永远不会红、
+  // 也就永远不会被修。归类只是为了让输出能区分"回放器漏了行"和"已知没做"。
+  out.knownGaps = out.unsupported.filter((u) => u.startsWith("scissor"));
+  out.unexpected = out.unsupported.filter((u) => !u.startsWith("scissor"));
+  out.verdict = (out.bad === 0 && out.unsupported.length === 0 && out.geo.ok)
+    ? "PASS" : "FAIL";
+  return out;
+}
+
+async function finish(out) {
+  await fetch("/report", { method: "POST", body: JSON.stringify(out) });
+  await fetch("/done", { method: "POST" });
+}
+
+function firstDiff(want, got) {
+  const n = Math.max(want.length, got.length);
+  for (let i = 0; i < n; i++) {
+    if (want[i] !== got[i]) return { i, want: want[i] ?? null, got: got[i] ?? null };
+  }
+  return null;
+}
+
+/** J4：8×4 的图，锚点 (10,20)，ox=2 oy=1 → 屏幕矩形应为 (8,19) 8×4。 */
+function checkAnchor(scene, sha) {
+  const rows = [
+    "asset image 1 8 4 00",
+    "draw 1 0 10.000000 20.000000 0.000000 1.000000 1.000000 2.000000 1.000000 255 255 255 255",
+  ];
+  const text = ["frb1 640 480 " + sha + " base 1", "frame 0", "dt 0.016667",
+    ...rows, "s_crc 0", "d_crc " + crc32(rows[1])].join("\n") + "\n";
+  const r = new Replayer(parseText(text), scene);
+  const sess = parseText(text);
+  const dbg = { rows: sess.entries.find((e) => e.kind === "frame").rows
+    .map(({ op, fields }) => op + ":" + JSON.stringify(fields)).slice(0, 4) };
+  r.replay(0);
+  // 不假定 Phaser 4 的对象类型名：把这一层里实际有什么打出来，再按名找
+  const kinds = r._layer.list.map((o) => o.type);
+  const img = r._layer.list.find((o) => o.type === "Image")
+    || r._layer.list.find((o) => typeof o.getBounds === "function"
+      && typeof o.setTexture === "function");
+  if (!img) return { ok: false, kinds, dbg, executed: r.executed,
+    unsupported: [...r.unsupported], note: "层里没有图片类对象" };
+  const b = img.getBounds();
+  const res = { x: b.x, y: b.y, w: b.width, h: b.height, kinds, dbg, executed: r.executed,
+    ok: near(b.x, 8) && near(b.y, 19) && near(b.width, 8) && near(b.height, 4) };
+  r.destroy();
+  return res;
+}
+
+new Phaser.Game({
+  type: Phaser.WEBGL, width: session.width, height: session.height,
+  parent: document.body, scene: [S],
+});
+</script>
+</body>
+</html>

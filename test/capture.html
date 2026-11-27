@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>phaser-fr 捕获验收</title>
+<body>
+<script>
+// 先装"把问题送出去"的钩子，再加载任何模块：模块顶层的 await 一失败，
+// 页面就静默死掉，驱动端只能看到"没回报"。
+(function () {
+  const send = (kind, msg) => fetch("/log", {
+    method: "POST", body: "[" + kind + "] " + msg }).catch(() => {});
+  window.addEventListener("error", (e) => send("error",
+    (e.message || "") + " @ " + (e.filename || "?") + ":" + (e.lineno || "?")), true);
+  window.addEventListener("unhandledrejection", (e) => send("rejection",
+    String(e.reason && e.reason.stack || e.reason)), true);
+  const origErr = console.error.bind(console);
+  console.error = function () {
+    send("console.error", Array.prototype.map.call(arguments, String).join(" "));
+    origErr.apply(null, arguments);
+  };
+})();
+</script>
+<script src="/phaser.min.js"></script>
+<script type="module">
+// 捕获验收页（由 test/run.mjs 用无头浏览器打开）。
+//
+// 验的不是"流能生成"，而是生成的东西**可信**：
+//   C1 逐帧：捕获的绘制行 == 独立手算的期望行（按场景配置算，不经捕获器）
+//   C2 逐帧：流内 d_crc == 重算；parseText(dumpText(parseText)) 逐字节相等
+//   C3 双跑：两个独立游戏实例各捕一遍，文本逐字节相同
+//   C4 回放对账：捕获的流喂回放器，executed == 流的绘制行、无 unsupported
+//   C5 回放稳定：同一流回放两遍，逐帧像素 CRC 相同
+//   C6 不静默丢：场景里的 Graphics（v0 不支持）必须出现在 unsupported，
+//      且 unsupported 里**只有**它——多了少了都算错
+import { Capture } from "/src/capture.mjs";
+import { makeStepper, STEP_MS } from "/src/stepper.mjs";
+import { Replayer } from "/src/replay.mjs";
+import { parseText, drawRows, recomputeDCrc, endOf, dumpText } from "/src/session.mjs";
+import { crc32 } from "/src/codec.mjs";
+
+const q = new URLSearchParams(location.search);
+const FRAMES = Number(q.get("frames")) || 4;
+const W = 320, H = 240;
+const SX = 10, SY = 20;                 // 相机滚动：期望值必须扣掉它
+const STEP_S = STEP_MS / 1000;
+
+// 场景配置（期望值从这里手算，见 expectedRows——与捕获器零共享）
+const IMG1 = { x: 40, y: 40 }, IMG2 = { x: 100, y: 40, sx: 2, sy: 3 };
+const IMG3 = { x: 150, y: 40, tint: 0xff0000, alpha: 0.5 };
+const RECT = { x: 200, y: 40, w: 32, h: 16, color: 0x00ff00 };
+const RECT2 = { x: 260, y: 40, w: 24, h: 48, lw: 2, color: 0xff00ff };
+const RECT3 = { x: 300, y: 120, w: 20, h: 10, fill: 0x0000ff, lw: 1, stroke: 0xffffff };
+const TEXT = { x: 40, y: 90, s: "HP 87", px: 16 };
+const CTR = { x: 120, y: 160, rect: { dx: 10, w: 16, h: 8, color: 0xff8000 },
+  img: { dx: -20 } };               // 容器：子对象坐标相对容器，相机滚动只扣一次
+const PXW = 4, PXH = 2;                 // 测试纹理尺寸（纯白）
+
+const facts = {};                       // Phaser 4 属性名/类型的一次性校准事实
+
+class World extends Phaser.Scene {
+  constructor() { super("world"); }
+  create() {
+    const cv = this.textures.createCanvas("px", PXW, PXH);
+    const c = cv.getContext();
+    c.fillStyle = "#ffffff"; c.fillRect(0, 0, PXW, PXH); cv.refresh();
+    this.cameras.main.setScroll(SX, SY);
+    this.img = this.add.image(IMG1.x, IMG1.y, "px").setName("img");
+    this.add.image(IMG2.x, IMG2.y, "px").setName("img2")
+      .setScale(IMG2.sx, IMG2.sy).setOrigin(0, 0);
+    this.add.image(IMG3.x, IMG3.y, "px").setName("img3")
+      .setTint(IMG3.tint).setAlpha(IMG3.alpha);
+    this.add.rectangle(RECT.x, RECT.y, RECT.w, RECT.h, RECT.color).setName("rect");
+    this.add.rectangle(RECT2.x, RECT2.y, RECT2.w, RECT2.h).setName("rect2")
+      .setStrokeStyle(RECT2.lw, RECT2.color);
+    this.add.rectangle(RECT3.x, RECT3.y, RECT3.w, RECT3.h, RECT3.fill).setName("rect3")
+      .setStrokeStyle(RECT3.lw, RECT3.stroke);
+    this.add.text(TEXT.x, TEXT.y, TEXT.s, { font: TEXT.px + "px monospace" }).setName("text");
+    this.add.graphics().fillStyle(0x0000ff, 1).fillCircle(80, 120, 10).setName("gfx");
+    this.add.container(CTR.x, CTR.y, [
+      this.add.rectangle(CTR.rect.dx, 0, CTR.rect.w, CTR.rect.h, CTR.rect.color).setName("crect"),
+      this.add.image(CTR.img.dx, 0, "px").setName("cimg"),
+    ]).setName("ctr");
+    this.n = 0;
+    recordFacts(this);
+    if (World.onCreate) World.onCreate(this);
+  }
+  update() {
+    if (this.img && this.img.scene) this.img.x = IMG1.x + this.n;   // 每帧右移 1px
+    this.n++;
+  }
+}
+World.onCreate = null;
+
+function recordFacts(sc) {
+  if (facts.done) return;
+  facts.done = true;
+  const by = (n) => sc.children.list.find((o) => o.name === n);
+  const bg = sc.game.config.backgroundColor;
+  facts.bg = { type: typeof bg, value: bg && typeof bg === "object" ? Object.keys(bg) : bg,
+    rgba: bg && typeof bg === "object" ? [bg.r, bg.g, bg.b, bg.a, bg.red, bg.alpha] : null,
+    rendererBg: sc.game.renderer.backgroundColor === undefined ? "(无)"
+      : Object.keys(sc.game.renderer.backgroundColor) };
+  const im = by("img");
+  facts.frameKeys = Object.keys(im.frame);
+  facts.frame = { x: im.frame.x, y: im.frame.y, w: im.frame.width, h: im.frame.height,
+    srcW: im.frame.source && im.frame.source[0] ? [im.frame.source[0].width, im.frame.source[0].height]
+      : im.frame.source && [im.frame.source.width, im.frame.source.height] };
+  facts.tint3 = by("img3").tintTopLeft;
+  const tx = by("text");
+  facts.text = { fontSize: tx.style.fontSize, fontFamily: tx.style.fontFamily,
+    fontStyle: tx.style.fontStyle, color: tx.style.color, resolution: tx.resolution,
+    tint: tx.tintTopLeft, width: tx.width, frameW: tx.frame && tx.frame.width };
+  const r2 = by("rect2"), r1 = by("rect");
+  facts.rect2 = { isFilled: r2.isFilled, isStroked: r2.isStroked, lineWidth: r2.lineWidth,
+    strokeColor: r2.strokeColor, strokeAlpha: r2.strokeAlpha };
+  facts.rect1 = { isFilled: r1.isFilled, isStroked: r1.isStroked, lineWidth: r1.lineWidth,
+    fillColor: r1.fillColor, fillAlpha: r1.fillAlpha };
+  facts.nodes = Object.keys(sc.game.renderer.renderNodes._nodes).sort();
+}
+
+function bootGame() {
+  return new Promise((resolve) => {
+    World.onCreate = resolve;
+    new Phaser.Game({ type: Phaser.WEBGL, width: W, height: H,
+      parent: document.body, scene: [World] });
+  });
+}
+
+/** 独立期望：第 k 帧应产出的绘制行（手算，不经捕获器）。 */
+function expectedRows(k) {
+  const f = (v) => v.toFixed(6);
+  return [
+    "clear 0 0 0 255",
+    `draw 1 0 ${f(IMG1.x + k - SX)} ${f(IMG1.y - SY)} 0.000000 1.000000 1.000000 `
+      + `${f(PXW / 2)} ${f(PXH / 2)} 255 255 255 255`,
+    `draw 1 0 ${f(IMG2.x - SX)} ${f(IMG2.y - SY)} 0.000000 ${f(IMG2.sx)} ${f(IMG2.sy)} `
+      + `0.000000 0.000000 255 255 255 255`,
+    `draw 1 0 ${f(IMG3.x - SX)} ${f(IMG3.y - SY)} 0.000000 1.000000 1.000000 `
+      + `${f(PXW / 2)} ${f(PXH / 2)} 255 0 0 ${Math.round(IMG3.alpha * 255)}`,
+    `rect 0 ${f(RECT.x - RECT.w / 2 - SX)} ${f(RECT.y - RECT.h / 2 - SY)} `
+      + `${f(RECT.w)} ${f(RECT.h)} 0.000000 0.000000 1.000000 0 255 0 255`,
+    `rect 1 ${f(RECT2.x - RECT2.w / 2 - SX)} ${f(RECT2.y - RECT2.h / 2 - SY)} `
+      + `${f(RECT2.w)} ${f(RECT2.h)} 0.000000 0.000000 ${f(RECT2.lw)} 255 0 255 255`,
+    `rect 0 ${f(RECT3.x - RECT3.w / 2 - SX)} ${f(RECT3.y - RECT3.h / 2 - SY)} `
+      + `${f(RECT3.w)} ${f(RECT3.h)} 0.000000 0.000000 1.000000 0 0 255 255`,
+    `rect 1 ${f(RECT3.x - RECT3.w / 2 - SX)} ${f(RECT3.y - RECT3.h / 2 - SY)} `
+      + `${f(RECT3.w)} ${f(RECT3.h)} 0.000000 0.000000 ${f(RECT3.lw)} 255 255 255 255`,
+    `print 2 "${TEXT.s}" ${f(TEXT.x - SX)} ${f(TEXT.y - SY)} 0.000000 1.000000 `
+      + `1.000000 255 255 255 255`,
+    `rect 0 ${f(CTR.x + CTR.rect.dx - CTR.rect.w / 2 - SX)} ${f(CTR.y - CTR.rect.h / 2 - SY)} `
+      + `${f(CTR.rect.w)} ${f(CTR.rect.h)} 0.000000 0.000000 1.000000 255 128 0 255`,
+    `draw 1 0 ${f(CTR.x + CTR.img.dx - SX)} ${f(CTR.y - SY)} 0.000000 1.000000 1.000000 `
+      + `${f(PXW / 2)} ${f(PXH / 2)} 255 255 255 255`,
+  ];
+}
+
+function firstDiff(want, got) {
+  const n = Math.max(want.length, got.length);
+  for (let i = 0; i < n; i++) {
+    if (want[i] !== got[i]) return { i, want: want[i] ?? null, got: got[i] ?? null };
+  }
+  return null;
+}
+
+async function captureRun(sc) {
+  const game = sc.game;
+  const st = await makeStepper(game);
+  sc.n = 0;                               // 循环已停，之后再重置才是帧 0 的状态
+  const cap = new Capture(game, { seed: 1 });
+  cap.install();
+  for (let k = 0; k < FRAMES; k++) {
+    cap.beginFrame(k); st.step(); cap.endFrame(STEP_S);
+  }
+  const out = { text: cap.toText(), unsupported: [...cap.unsupported].sort(),
+    nodeCalls: { ...cap.nodeCalls }, st };
+  cap.uninstall();
+  return out;
+}
+
+/** 画布像素 CRC（IEEE CRC32 over RGBA 字节；同 codec.crc32 的多项式）。 */
+const CRC_T = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function pixelCrc(game) {
+  const gl = game.renderer.gl, cv = game.canvas;
+  if (!gl || !cv) return -1;
+  const buf = new Uint8Array(cv.width * cv.height * 4);
+  gl.readPixels(0, 0, cv.width, cv.height, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) c = CRC_T[(c ^ buf[i]) & 255] ^ (c >>> 8);
+  return ((c ^ 0xFFFFFFFF) >>> 0);
+}
+
+async function replayCheck(sc, text, st) {
+  sc.children.removeAll(true);
+  sc.cameras.main.setScroll(0, 0);        // 回放器画的是屏幕坐标，相机别再滚
+  const session = parseText(text);
+  const rep = new Replayer(session, sc);
+  const frames = session.entries.filter((e) => e.kind === "frame");
+  const res = { frames: [], unsupported: [], crc1: [], crc2: [], ok: true };
+  for (let pass = 0; pass < 2; pass++) {
+    for (const f of frames) {
+      rep.replay(f.no);
+      st.step();                          // 同步渲染
+      (pass === 0 ? res.crc1 : res.crc2).push(pixelCrc(sc.game));
+      if (pass === 0) {
+        const want = drawRows(f), got = rep.executed;
+        const same = got.length === want.length && got.every((l, i) => l === want[i]);
+        if (!same) res.ok = false;
+        res.frames.push({ no: f.no, ok: same, executed: got.length, expected: want.length,
+          firstDiff: same ? null : firstDiff(want, got) });
+      }
+    }
+  }
+  res.unsupported = [...rep.unsupported];
+  rep.destroy();
+  res.stable = res.crc1.join() === res.crc2.join();
+  if (!res.stable || res.unsupported.length) res.ok = false;
+  return res;
+}
+
+async function main() {
+  const results = [];
+  const check = (ok, name, note, actual) => results.push({ ok, name, note, actual });
+  let verdict = "FAIL";
+
+  const sc1 = await bootGame();
+  const r1 = await captureRun(sc1);
+  const rep = await replayCheck(sc1, r1.text, r1.st);
+  sc1.game.destroy(true);
+
+  const sc2 = await bootGame();
+  const r2 = await captureRun(sc2);
+  sc2.game.destroy(true);
+
+  // C1/C2：逐帧对独立期望 + 自洽
+  const session = parseText(r1.text);
+  const frames = session.entries.filter((e) => e.kind === "frame");
+  check(frames.length === FRAMES, "C0 帧数", `期望 ${FRAMES}`, String(frames.length));
+  let geoBad = 0, crcBad = 0, firstGeo = null, firstCrc = null;
+  for (const f of frames) {
+    const want = expectedRows(f.no), got = drawRows(f);
+    const same = got.length === want.length && got.every((l, i) => l === want[i]);
+    if (!same) { geoBad++; firstGeo = firstGeo || { no: f.no, ...firstDiff(want, got), got }; }
+    if (endOf(f).d_crc !== recomputeDCrc(f)) { crcBad++; firstCrc = firstCrc || f.no; }
+  }
+  check(geoBad === 0, "C1 绘制行 == 独立期望（逐帧逐行）", `${frames.length} 帧`,
+    firstGeo ? `帧 ${firstGeo.no} 第 ${firstGeo.i} 行：应 ${firstGeo.want} 得 ${firstGeo.got}\n全部：${firstGeo.got.join(" | ")}` : "");
+  check(crcBad === 0, "C2a 流内 d_crc == 重算", "", firstCrc === null ? "" : "帧 " + firstCrc);
+  check(dumpText(session) === r1.text, "C2b parseText→dumpText 逐字节相等");
+
+  // C3：双跑
+  check(r1.text === r2.text, "C3 双跑逐字节相同", `两实例各 ${FRAMES} 帧`,
+    r1.text === r2.text ? "" : JSON.stringify(firstDiff(r1.text.split("\n"), r2.text.split("\n"))));
+
+  // C4/C5：回放对账 + 稳定
+  const repBad = rep.frames.filter((f) => !f.ok);
+  check(rep.ok && repBad.length === 0 && rep.unsupported.length === 0,
+    "C4 捕获的流回放：executed == 绘制行，无 unsupported",
+    `${rep.frames.length} 帧`,
+    repBad.length ? `帧 ${repBad[0].no}：应 ${repBad[0].expected} 行 得 ${repBad[0].executed}；${JSON.stringify(repBad[0].firstDiff)}`
+      : (rep.unsupported.join(", ") || ""));
+  check(rep.stable, "C5 回放两遍逐帧像素 CRC 相同", `帧数 ${rep.crc1.length}`,
+    rep.stable ? "" : `第一遍 ${rep.crc1.join(",")} 第二遍 ${rep.crc2.join(",")}`);
+
+  // C6：不静默丢。Graphics 是场景里唯一 v0 不支持的对象——它必须在
+  // unsupported 里，且不能有别的东西。
+  const uns = r1.unsupported;
+  const hasGfx = uns.some((u) => u.startsWith("Graphics:"));
+  const others = uns.filter((u) => !u.startsWith("Graphics:"));
+  check(hasGfx && others.length === 0, "C6 不静默丢：Graphics 已登记，且无其它 unsupported",
+    `unsupported = ${JSON.stringify(uns)}；节点调用 ${JSON.stringify(r1.nodeCalls)}`,
+    others.join(", "));
+
+  const bad = results.filter((r) => !r.ok).length;
+  verdict = bad === 0 ? "PASS" : "FAIL";
+  const out = { results, bad, verdict, facts, unsupported: uns, nodeCalls: r1.nodeCalls,
+    replay: { crc1: rep.crc1, crc2: rep.crc2, unsupported: rep.unsupported },
+    stream: r1.text, streamHash: crc32(r1.text) };
+  await fetch("/report", { method: "POST", body: JSON.stringify(out) });
+  await fetch("/done", { method: "POST" });
+}
+
+main().catch(async (e) => {
+  await fetch("/report", { method: "POST", body: JSON.stringify({ error: String(e && e.stack || e) }) });
+  await fetch("/done", { method: "POST" });
+});
+</script>
+</body>
+</html>
