@@ -1,0 +1,17 @@
+# node
+node_modules/
+npm-debug.log*
+
+# 录制产物（.fr 流 / 事件队列 / 会话日志）——按需再生，不入库
+*.fr.chatlog
+*.fr.evq
+*.fr.evinj
+runs/
+
+# 本地探针与临时脚本（约定：下划线前缀不入库）
+_*
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

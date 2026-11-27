@@ -1,0 +1,13 @@
+{
+  "name": "phaser-fr",
+  "version": "0.0.1",
+  "description": "FR 帧流在 Phaser（web 2D）上的前端：把绘制调用记成可判据的文本流，并回放它",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "conformance": "node src/conformance.mjs test/golden/l0_session.fr",
+    "test": "npm run conformance"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}
