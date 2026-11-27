@@ -41,7 +41,61 @@ npm run test:known-gaps       # 全 op 流回放：目前因 scissor 判 FAIL（
 产出另经主仓库工具交叉验证（零改动）：`python tools/fr_lint.py` 全绿、`fr_check.py` OK、
 `fr_dump.py --geo` 派生的屏幕矩形正确。
 
-## 捕获怎么挂（实测结论，不是猜的）
+## 真实靶子冒烟（`test/smoke.html`）
+
+`test/smoke/` 是 **Phaser 官方示例游戏的原样拷贝**（一个字不改；来自
+[phaserjs/examples](https://github.com/phaserjs/examples) 的 `public/src/games/`）。
+冒烟页把它们的渲染管线接上捕获器，回答的是**测量**问题：捕获面在真游戏上有多大洞？
+
+```bash
+FR_QUERY=game=breakout node test/run.mjs smoke.html     # atlas 帧 + 物理 + 指针
+FR_QUERY=game=stacker  node test/run.mjs smoke.html     # 图片 + 带阴影文字 + Rectangle + Grid
+FR_QUERY=game=snowmen  node test/run.mjs smoke.html     # 多场景 ES module + 动画 + Shader + 物理 + 键盘
+FR_QUERY=game=snowmen&debug=1 ...                       # 附逐帧物理/tween 内部量
+```
+
+资产不在本仓：`/assets/*` 本地缺失时从官方 CDN 取一次并缓存在系统临时目录（与 Phaser
+本体同一套"首次联网、之后离线"口径）。冒烟**不在 `npm test` 里**（要联网、要几十秒）。
+
+退出码只有两条硬不变量：**不许静默丢**、**写了独立期望的靶子必须对上**。测量数字只打印。
+
+### 量到的结果（2026-11-28，Phaser 4.2.1 + 无头 Edge + WebGL）
+
+| 靶子 | 形态 | 100/120 帧出行 | 静默丢 | 独立期望 |
+|---|---|---|---|---|
+| Breakout | 单文件、atlas 帧（砖 60+球+拍）、arcade 物理、指针 | draw 7359（全部） | 0 | **前 36 帧逐行零失配**，资产行与 atlas JSON 逐行相等 |
+| Stacker | 图片 + 带阴影文字 + Rectangle + Grid | draw 240 / print 410 / rect 590 | 0（Grid 120 个对象已登记） | 未写（只测量） |
+| Snowmen Attack | 4 场景 ES module、atlas 动画、Shader、tween、物理、键盘 | draw 2135 / print 220 | 0（Shader 10 个已登记） | 未写（只测量） |
+
+三条流都过主仓 `fr_lint` / `fr_check` 零改动。
+
+### 这轮暴露的洞（都已修）
+
+- **atlas 切片**：真游戏的图几乎全是 atlas 帧（Breakout 100%、Snowmen 全部精灵）。
+  现在发 `asset quad`（LÖVE `newQuad(x,y,w,h,sw,sh)` 同义），锚点按 cut 尺寸与 trim
+  偏移换算。Phaser 4 的帧字段口径（`Frame.setSize`/`setTrim` 源码）：`cutX/Y/Width/Height`
+  = 源图矩形，`x/y` = trim 偏移，`width/height` = **裁后**尺寸，未裁尺寸只在 `data.sourceSize`。
+- **一个对象多笔绘制**（Grid 每帧 125 次节点调用、Graphics 一整条路径）：按对象计而不是
+  按节点调用计，否则缺口被放大 150 倍。
+- **渲染节点清单不全**（Snowmen 的 Shader 走的节点不在清单里 → 一笔都没登记）：改成
+  **对象层对账**——每帧记录走过 `renderWebGLStep` 的对象，帧末凡既没出行也没登记的
+  一律登记 `渲染节点未覆盖`。静默丢从此结构上不可能，不依赖枚举节点。
+
+### 还没做到的：跨运行逐字节相同
+
+捕获器能保证"一帧里画了什么"记对（上面全部为证），但**真游戏两次运行产出相同的流**
+还要游戏自身与环境配合，这轮量出三个坑（都记在 `src/stepper.mjs` 与计划文档里）：
+
+1. 游戏的随机源（`Phaser.Math.Between` 底层就是全局 `Math.random`）→ 冒烟页把
+   `Math.random` 换成 `mulberry32(seed)`，`FR_QUERY=seed=random` 可关；
+2. **TweenManager 用墙钟**（`Date.now` 攒 gap 才 tick）→ 虚拟钟同时虚拟 `Date.now`；
+3. **delta 不是常数**（`k×STEP` 的相邻差差几个 ulp）+ 物理固定步进的严格浮点比较
+   → 钉 `lastTime` 让 delta 恒等，并把物理累加器归零。
+
+这三条修完后仍偶发不一致（同一指纹重复出现、间歇性离群），差异落在物理位置的末位到
+几十像素（取决于跑过多少帧相位），源头是**资产异步加载期间场景已经跑过可变帧数**。
+彻底解决要把"加载"与"推进"彻底分离（或让游戏提供确定性入口），不在 v0.1 范围内——
+这里如实登记，不声称真游戏逐字节可复现。
 
 Phaser 4 的渲染是**渲染节点图**（`renderer.renderNodes._nodes`），节点**按类型共享实例**。
 探针与数据在主仓 `docs/probes/phaser/` 与 `docs/plans/2026-11-27-multi-frontend-phaser.md`。
@@ -50,20 +104,21 @@ Phaser 4 的渲染是**渲染节点图**（`renderer.renderNodes._nodes`），�
 - **几何**来自节点层 `run` **返回后**读参数里的变换节点——早读一格整体错位、流照样合法。
 - 坐标是相机变换之后的屏幕坐标，正是 FR 要的绝对坐标（相机在内核端结算）。
 - quad 角序（实测）：左上 → 左下 → 右下 → 右上。
-- 帧步长：虚拟时钟四步配方（`src/stepper.mjs` 头注释），每拍 delta 恒等于 1/60。
+- 帧步长：虚拟时钟五步配方（`src/stepper.mjs` 头注释），每拍 delta 恒等、墙钟同步虚拟化。
 
 ## v0.1 捕获的覆盖
 
 | 行 | 来源 | 备注 |
 |---|---|---|
 | `clear` | `game.config.backgroundColor` | 每帧第一行；Phaser Color 的 r/g/b/a 都是 0–255（实测） |
-| `draw` | Image / Sprite | 整帧纹理、无旋转；缩放与锚点按屏幕几何反推（含相机 zoom） |
-| `print` | Text | 字体尺寸 = style.fontSize × resolution；颜色 = style.color；带 tint 拒绝 |
+| `draw` | Image / Sprite | 整帧与 atlas 帧都支持：帧 ≠ 源图时发 `asset quad`；锚点含 trim 与原点；旋转未支持（如实拒绝） |
+| `print` | Text | 字体尺寸 = style.fontSize；颜色 = style.color；带 tint 拒绝 |
 | `rect` 0 | Rectangle 填充 | `FillRect` 节点的 quad |
 | `rect` 1 | Rectangle 描边 | `StrokePath` 节点的**变换矩阵**（平移 = 屏幕中心、a/d = 有效缩放）+ 对象宽高；该节点的 quad 是上一个对象的（过期），不能用 |
 
-不支持的**不静默丢**：Graphics 的 fill/stroke 路径、旋转对象、atlas 切片、相机底色
-（`FillCamera`）等都进 `Capture.unsupported`（带原因）。验收据此判 FAIL——"已知"不等于"放行"。
+不支持的**不静默丢**（三道闸）：绘制时拒绝的进 `unsupported`；帧末在**对象层对账**，
+渲染过却既没出行也没登记的对象一律登记 `渲染节点未覆盖`。Graphics 路径、旋转对象、
+Shader、相机底色（`FillCamera`）都在此类。验收据此判 FAIL——"已知"不等于"放行"。
 
 `s_crc` 固定记 0：FR 里它是 Lua 堆状态根的 CRC，浏览器侧没有 Lua 堆——如实说明，不是假装算过。
 `d_crc` 是真算的。资产载荷是 1 字节占位、尺寸是真的（浏览器里读回像素是另一件事，回放器按声明尺寸合成纹理）。

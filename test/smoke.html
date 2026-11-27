@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>phaser-fr 真实靶子冒烟</title>
+<body>
+<div id="phaser-example"></div>
+<script>
+// 先装"把问题送出去"的钩子，再加载任何模块：模块顶层的 await 一失败，
+// 页面就静默死掉，驱动端只能看到"没回报"。
+(function () {
+  const send = (kind, msg) => fetch("/log", {
+    method: "POST", body: "[" + kind + "] " + msg }).catch(() => {});
+  window.addEventListener("error", (e) => send("error",
+    (e.message || "") + " @ " + (e.filename || "?") + ":" + (e.lineno || "?")), true);
+  window.addEventListener("unhandledrejection", (e) => send("rejection",
+    String(e.reason && e.reason.stack || e.reason)), true);
+  const origErr = console.error.bind(console);
+  console.error = function () {
+    send("console.error", Array.prototype.map.call(arguments, String).join(" "));
+    origErr.apply(null, arguments);
+  };
+})();
+</script>
+<script src="/phaser.min.js"></script>
+<script type="module">
+// 真实靶子冒烟页（node test/run.mjs smoke.html，FR_QUERY=game=breakout|stacker|snowmen）。
+//
+// 靶子是 Phaser 官方示例里的完整小游戏（test/smoke/*，原样拷贝、一个字不改）。
+// 这里不是验收，是**测量**——回答"捕获面在真游戏上有多大洞"：
+//   1. 每帧各 op 出了多少行、各对象类型渲染了几笔（对象层 renderWebGLStep 计数）
+//   2. unsupported 的构成：按原因**计数**（去重集合看不出每帧丢几笔）
+//   3. 静默丢：某类型渲染了 n 笔，出行 + 登记凑不够 n —— 捕获面有洞的直接证据
+// 结果与结论进主仓 docs/plans/2026-11-27-multi-frontend-phaser.md。
+//
+// 输入走真实 DOM 事件，不走插件 emit：Phaser 4 InputManager 绑的是 canvas 上的
+// mouse*（源码实测），键盘事件名只有 'keydown-';  JustDown 这类依赖按键状态的
+// 游戏逻辑只有真按键才驱动得了。附带发现：Stacker 用的 'keydown_SPACE' 在 4.2.1
+// 下不存在，它的键盘开局在该版本失效——所以 Stacker 用点击驱动。
+import { Capture } from "/src/capture.mjs";
+import { makeStepper, STEP_MS } from "/src/stepper.mjs";
+import { crc32, renderLine } from "/src/codec.mjs";
+import { parseText, dumpText, recomputeDCrc, endOf } from "/src/session.mjs";
+
+const q = new URLSearchParams(location.search);
+const GAME = q.get("game") || "breakout";
+const FRAMES = Number(q.get("frames")) || 120;
+const SEED = q.get("seed") || "1";             // 游戏自身的随机源钉死（见 fixRandom）
+const DEBUG = q.get("debug") === "1";          // 逐帧诊断（物理/动画内部量）
+const DT = STEP_MS / 1000;
+
+/** 游戏自己的随机（Phaser.Math.Between 底层就是全局 Math.random）让两次运行不同——
+ *  捕获器替不了游戏确定，这与 LÖVE 侧录制器的 FR_SEED 同义：靶游戏得有种子。
+ *  这里把 Math.random 换成 mulberry32(seed)；seed=random 则保留原生的（量非确定性）。 */
+let rndCalls = 0;                              // Math.random 被调了几次（定位序列分叉）
+function fixRandom() {
+  const next = mulberry32(Number(SEED) | 0);
+  if (SEED === "random") return;
+  Math.random = () => { rndCalls++; return next(); };
+}
+function mulberry32(a) {
+  return function () {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+fixRandom();
+
+// ---- 截获游戏实例：示例代码自己 new Phaser.Game(config)，包一层构造器拿到它 ----
+const RealGame = Phaser.Game;
+let game = null;
+function PatchedGame(...a) { const g = new RealGame(...a); game = g; return g; }
+PatchedGame.prototype = RealGame.prototype;
+Object.setPrototypeOf(PatchedGame, RealGame);
+Phaser.Game = PatchedGame;
+
+// ---- 等待工具：全程手动步进，以状态为准轮询，不靠事件时序 ----
+// 游戏循环一启动就 sleep（makeStepper），之后所有游戏时间只由 st.step() 推进；
+// 网络/解码回调在步与步之间跑，但不推进游戏时间——到达玩场景之前走了多少真实帧
+// 不可控（随网络/时序变），tween/方块的起点就会带着这段不可控时间（实测：Stacker 与
+// Snowmen 随机源钉死后两遍指纹仍不同，改成全程步进后一致）。
+const raf = () => new Promise((r) => requestAnimationFrame(r));
+let st = null;                                   // makeStepper 的步进器（main 里建）
+const pause = () => new Promise((r) => setTimeout(r, 0));
+async function stepUntil(pred, what, maxSteps = 50000) {
+  for (let i = 0; i < maxSteps; i++) {
+    if (pred()) return i;
+    st.step();
+    await pause();
+  }
+  throw new Error("步进等待超时：" + what + "  现场 " + JSON.stringify(diag()));
+}
+/** 超时/异常时的现场：各场景状态、加载器里每个文件的状态——定位"卡在哪"。
+ *  每个字段单独防御：诊断函数自己不能再抛（踩过：凭记忆写了不存在的 API）。 */
+function diag() {
+  if (!game) return { game: null };
+  const safe = (fn) => { try { return fn(); } catch (e) { return "ERR " + (e && e.message); } };
+  const fileState = (f) => (f.key || "?") + "[" + (f.type || "?") + "]:" + (f.state || "?")
+    + (f.percentComplete != null ? ":" + f.percentComplete : "");
+  return {
+    scenes: safe(() => game.scene.getScenes(false).map((s) => ({ key: s.scene.key, status: s.sys.settings.status,
+      active: s.scene.isActive(), loading: !!(s.load && s.load.isLoading()),
+      files: s.load && s.load.queue ? [...s.load.queue].map(fileState) : null,
+      inflight: s.load && s.load.inflight ? [...s.load.inflight].map(fileState) : null }))),
+    textures: safe(() => Object.keys(game.textures.list)),
+    renderer: safe(() => game.renderer.type), loop: safe(() => ({ started: game.loop.started, running: game.loop.running })),
+    audio: safe(() => game.sound && game.sound.locked),
+  };
+}
+async function waitFor(pred, what, limitMs = 20000) {
+  const t0 = performance.now();
+  while (performance.now() - t0 < limitMs) { if (pred()) return; await raf(); }
+  throw new Error("等待超时：" + what + "  现场 " + JSON.stringify(diag()));
+}
+const idle = () => game.scene.getScenes(true)
+  .every((s) => !(s.load && s.load.isLoading()));
+async function waitScene(key) {
+  await stepUntil(() => game.scene.isActive(key) && idle(), "场景 " + key);
+  st.step(); await pause(); st.step(); await pause();   // create 之后再固定走两拍，场景队列落定
+}
+function loadScript(src) {
+  return new Promise((ok, no) => {
+    const s = document.createElement("script");
+    s.src = src; s.onload = ok; s.onerror = () => no(new Error("加载失败 " + src));
+    document.head.appendChild(s);
+  });
+}
+
+// ---- 真实 DOM 输入 ----
+function mouse(type, x, y) {
+  const r = game.canvas.getBoundingClientRect();
+  game.canvas.dispatchEvent(new MouseEvent(type, {
+    clientX: r.left + x, clientY: r.top + y, button: 0,
+    buttons: type === "mouseup" ? 0 : 1, bubbles: true, cancelable: true }));
+}
+const KEYS = { SPACE: [32, "Space", " "], UP: [38, "ArrowUp", "ArrowUp"], DOWN: [40, "ArrowDown", "ArrowDown"] };
+function key(type, name) {
+  const [kc, code, k] = KEYS[name];
+  const e = new KeyboardEvent(type, { keyCode: kc, which: kc, code, key: k, bubbles: true, cancelable: true });
+  if (e.keyCode !== kc) {                 // 构造器没把 keyCode 带进去就补上
+    Object.defineProperty(e, "keyCode", { get: () => kc });
+    Object.defineProperty(e, "which", { get: () => kc });
+  }
+  game.canvas.dispatchEvent(e);           // 冒泡到 document/window：绑在哪层都收到
+}
+
+// ---- 每个靶子：怎么走到"玩"的场景、每帧发什么输入 ----
+const DRIVERS = {
+  breakout: {
+    play: "breakout",
+    // 单文件。atlas 帧：砖 60 + 球 + 拍；指针开球、拍随指针
+    async reach() { await waitScene("breakout"); },
+    before(k) {
+      if (k === 0) { mouse("mousemove", 400, 300); mouse("mouseup", 400, 300); }   // 开球
+      mouse("mousemove", 400 + Math.round(300 * Math.sin(k / 7)), 300);            // 拍随正弦走
+    },
+  },
+  stacker: {
+    play: "game",
+    // boot →（WebFont 加载完）instructions → game。开局用点击（见文件头注释）
+    async reach() {
+      await waitScene("instructions");
+      mouse("mousedown", 400, 300); mouse("mouseup", 400, 300);
+      await waitScene("game");
+    },
+    before(k) { if ([30, 70, 110].includes(k)) { mouse("mousedown", 400, 300); mouse("mouseup", 400, 300); } },
+  },
+  snowmen: {
+    play: "MainGame",
+    // Boot → Preloader → MainMenu →（SPACE）MainGame →（SPACE）开始。
+    // Preloader 只在声音锁住时才等点击；驱动器加了 autoplay 策略后声音不锁，它会自己
+    // 进 MainMenu——这时若再点一下，点击会落到 MainMenu 的 pointerdown → 直接跳 MainGame，
+    // MainMenu 帧（Shader 对象）就量不到（踩过）。所以只在真锁住时才点。
+    async reach() {
+      await stepUntil(() => game.scene.isActive("MainMenu")
+        || (game.scene.isActive("Preloader") && idle()), "Preloader 加载完");
+      if (!game.scene.isActive("MainMenu")) { mouse("mousedown", 512, 384); mouse("mouseup", 512, 384); }
+      await waitScene("MainMenu");
+    },
+    // 前 11 帧留在 MainMenu（量 Shader 对象与 tween 中的图片）；k=10 的 SPACE 让
+    // MainMenu 切 MainGame（k=11 起 = MainGame 帧）；k=14 时 MainGame 的 create 已跑过，
+    // 再按一次才真正开始。每次按下隔 2 拍松开，保证下一次是 fresh press。
+    before(k) {
+      for (const [name, downs] of [["SPACE", [10, 14, 25, 45, 75]], ["UP", [40]], ["DOWN", [60]]]) {
+        for (const d of downs) {
+          if (k === d) key("keydown", name);
+          if (k === d + 2) key("keyup", name);
+        }
+      }
+    },
+  },
+};
+
+// ---- 对象层计数：谁被渲染了几笔（与 capture 同款幂等包装；每帧清零）----
+const wrapped = new Set();
+let rendered = {};
+function wrapCounter() {
+  const walk = (o) => {
+    let p = Object.getPrototypeOf(o);
+    while (p && p !== Object.prototype) {
+      if (Object.prototype.hasOwnProperty.call(p, "renderWebGLStep")) {
+        if (!wrapped.has(p)) {
+          wrapped.add(p);
+          const orig = p.renderWebGLStep;
+          p.renderWebGLStep = function (...a) {
+            rendered[this.type] = (rendered[this.type] || 0) + 1;
+            return orig.apply(this, a);
+          };
+        }
+        return;
+      }
+      p = Object.getPrototypeOf(p);
+    }
+  };
+  for (const sc of game.scene.getScenes(true)) (sc.children.list || []).forEach(walk);
+}
+
+function walkAll(fn) {
+  const w = (o) => { fn(o); if (Array.isArray(o.list)) o.list.forEach(w); };
+  for (const sc of game.scene.getScenes(true)) (sc.children.list || []).forEach(w);
+}
+
+const sum = (objs) => {
+  const o = {};
+  for (const x of objs) for (const [k, v] of Object.entries(x)) o[k] = (o[k] || 0) + v;
+  return o;
+};
+
+/** 逐帧诊断：物理累加器与步数、雪球 body 状态、动画帧号——查帧相位差用。 */
+let dbgWorld = null;                            // 本帧 world.update 收到的 delta / time
+function wrapWorldDelta() {
+  const sc = game.scene.getScenes(true)[0];
+  const w = sc && sc.physics && sc.physics.world;
+  if (!w || w.__frWrapped) return;
+  w.__frWrapped = true;
+  const orig = w.update;
+  w.update = function (...a) {
+    dbgWorld = { arg1: a[1], time: a[0], frame: w._frameTimeMS, ts: w.timeScale, fixed: w.fixedStep };
+    return orig.apply(this, a);
+  };
+}
+function dbgFrame() {
+  const safe = (fn, d = null) => { try { return fn(); } catch { return d; } };
+  const sc = game.scene.getScenes(true)[0];
+  const w = safe(() => sc.physics.world);
+  const sb = safe(() => sc.children.list.find((o) => o.type === "Sprite" && o.body
+    && o.body.enable && o.scaleX === 0.5));
+  return {
+    el: w ? +w._elapsed.toFixed(6) : null, steps: w ? w.stepsLastFrame : null,
+    wd: dbgWorld ? dbgWorld.arg1 : null, loopD: game.loop.delta, raw: game.loop.rawDelta,
+    x: sb ? +sb.x.toFixed(4) : null, vx: sb && sb.body ? +sb.body.velocity.x.toFixed(3) : null,
+  };
+}
+
+// ---- 独立期望（按游戏手写，不经捕获器；有的话逐帧比对并决定退出码）----
+const EXPECT = {
+  // Breakout：砖 60 = staticGroup(frameQuantity 10 × 6 色) + gridAlign(10×6, 64×32, 起点 112,100)
+  // → 第 i 块：帧 = colors[floor(i/10)]，中心 = (112 + 64·(i%10) + 32, 100 + 32·floor(i/10) + 16)
+  // ——GridAlign 的 position 缺省是 CENTER，对象**中心**落在格子中心（实测对账后改的期望，
+  // 第一次按"格原点"算错了一格的一半）。
+  // 帧矩形从 atlas JSON 独立读（Texture Packer hash：frame = 源图矩形，spriteSourceSize = trim 偏移，
+  // sourceSize = 未裁尺寸）。资产号按首次出现顺序：图 1，quad 2..7 = 六色，8 = 球，9 = 拍。
+  // 球以 −300px/s 从 y=500 上升，实测第 38 帧就撞掉第一块砖（球比目测的大）——
+  // 前 36 帧无碰撞、砖全在，期望只覆盖这段；之后的物理轨迹不做手算。
+  async breakout() {
+    const atlas = await (await fetch("/assets/games/breakout/breakout.json")).json();
+    const colors = ["blue1", "red1", "green1", "yellow1", "silver1", "purple1"];
+    const f6 = (v) => v.toFixed(6);
+    const geo = (n) => {
+      const f = atlas.frames[n];
+      return { cut: f.frame, ss: f.spriteSourceSize || { x: 0, y: 0 }, sz: f.sourceSize || f.frame };
+    };
+    const quadLine = (id, n) => {
+      const { cut } = geo(n);
+      return `asset quad ${id} ${f6(cut.x)} ${f6(cut.y)} ${f6(cut.w)} ${f6(cut.h)} `
+        + `${f6(atlas.meta.size.w)} ${f6(atlas.meta.size.h)}`;
+    };
+    const drawLine = (id, n, x, y) => {
+      const { ss, sz } = geo(n);
+      return `draw 1 ${id} ${f6(x)} ${f6(y)} 0.000000 1.000000 1.000000 `
+        + `${f6(sz.w / 2 - ss.x)} ${f6(sz.h / 2 - ss.y)} 255 255 255 255`;
+    };
+    const scene = game.scene.getScene("breakout");
+    return {
+      frames: 36,
+      assets: [`asset image 1 ${atlas.meta.size.w} ${atlas.meta.size.h} 00`,
+        ...colors.map((n, i) => quadLine(2 + i, n)), quadLine(8, "ball1"), quadLine(9, "paddle1")],
+      rows(k) {
+        const rows = [];
+        for (let i = 0; i < 60; i++) {
+          const c = i % 10, r = Math.floor(i / 10), n = colors[r];
+          rows.push(drawLine(2 + r, n, 112 + 64 * c + 32, 100 + 32 * r + 16));
+        }
+        rows.push(drawLine(8, "ball1", scene.ball.x, scene.ball.y));      // 对象位置 → 锚点（原点 0.5）
+        const px = Phaser.Math.Clamp(400 + Math.round(300 * Math.sin(k / 7)), 52, 748);   // 拍随指针
+        rows.push(drawLine(9, "paddle1", px, 550));
+        return rows;
+      },
+    };
+  },
+};
+
+function firstDiff(want, got) {
+  const n = Math.max(want.length, got.length);
+  for (let i = 0; i < n; i++) if (want[i] !== got[i]) return { i, want: want[i] ?? null, got: got[i] ?? null };
+  return null;
+}
+
+async function main() {
+  // 资产统一走本地代理（环境设置，不改游戏代码）：无头浏览器直连官方 CDN 的请求会
+  // 整体悬停（实测 Snowmen 12 个文件全部 state 11 / 进度 −1，而 Node 侧能取到），
+  // 而 Breakout/Stacker 的相对路径已经由 run.mjs 的 /assets/* 代理兜住。把 setBaseURL
+  // 改成空操作，Snowmen 的相对路径也落到本服务器。音频文件同样被代理，不在 FR 范围内。
+  if (!Phaser.Loader || !Phaser.Loader.LoaderPlugin) throw new Error("Phaser.Loader.LoaderPlugin 不存在");
+  Phaser.Loader.LoaderPlugin.prototype.setBaseURL = function () { return this; };
+
+  // 载入游戏（原样）：ES module 的 import，经典脚本的 <script>
+  if (GAME === "snowmen") await import("/test/smoke/snowmen-attack/main.js");
+  else await loadScript(`/test/smoke/${GAME}/${GAME}.js`);
+  await waitFor(() => game && game.loop && game.loop.started && game.loop.running, "游戏循环启动");
+  st = await makeStepper(game);                       // 从这一刻起游戏时间只由 st.step() 推进
+  const driver = DRIVERS[GAME];
+  await driver.reach();
+  const rndAtStart = rndCalls;                        // 到达玩场景前游戏消耗的随机数个数
+  // 捕获前把物理世界的固定步进累加器归零：它是"够一个 frameTime 才走一步"的余数，
+  // 带着到达路径上可变的历史（加载耗时决定跑过多少帧），相位不同则之后每帧走
+  // 一步还是两步不同（Snowmen 实测：两次运行第 60 帧起物理位置差 22px）。
+  // 归零后配合恒定的 delta，物理的步进序列就与历史无关。
+  for (const sc of game.scene.getScenes(true)) {
+    const w = sc.physics && sc.physics.world;
+    if (w) { w._elapsed = 0; w.stepsLastFrame = 0; }
+  }
+
+  const ex = EXPECT[GAME] ? await EXPECT[GAME]() : null;     // 独立期望（atlas JSON 等）
+  const cap = new Capture(game, { seed: 1 });
+  cap.install();
+  const perFrame = [];
+  const expectRows = [];
+  let lastMiss = {};
+  for (let k = 0; k < FRAMES; k++) {
+    wrapCounter(); wrapWorldDelta(); rendered = {};
+    driver.before(k);
+    cap.beginFrame(k);
+    st.step();
+    const f = cap.endFrame(DT);
+    // 期望要在帧内评估（读的是对象此刻的状态），不是事后
+    if (ex && k < ex.frames) {
+      const want = ex.rows(k);
+      const got = f.rows.filter((r) => r.type).map(({ op, fields }) => renderLine(op, fields));
+      const d = firstDiff(want, got);
+      expectRows.push({ k, ok: !d, diff: d });
+    }
+    const rowsByOp = {}, rowsByType = {};
+    for (const r of f.rows) {
+      if (!r.type) continue;
+      rowsByOp[r.op] = (rowsByOp[r.op] || 0) + 1;
+      rowsByType[r.type] = (rowsByType[r.type] || 0) + 1;
+    }
+    const miss = {};
+    for (const [reason, n] of Object.entries(cap.unsupportedCounts)) {
+      const d = n - (lastMiss[reason] || 0);
+      if (d) miss[reason] = d;
+    }
+    lastMiss = { ...cap.unsupportedCounts };
+    // 按对象计：一个 Graphics/Grid 的一笔绘制可能是几十次节点调用
+    const missedByType = {};
+    for (const o of cap.missedObjects) missedByType[o.type] = (missedByType[o.type] || 0) + 1;
+    perFrame.push({ k, rowsByOp, rowsByType, rendered: { ...rendered }, miss, missedByType, rnd: rndCalls,
+      dbg: DEBUG ? dbgFrame() : undefined });
+  }
+  cap.uninstall();
+  const text = cap.toText();
+  const sess = parseText(text);
+
+  const rowsByOp = sum(perFrame.map((f) => f.rowsByOp));
+  const rowsByType = sum(perFrame.map((f) => f.rowsByType));
+  const renderedTotal = sum(perFrame.map((f) => f.rendered));
+  const missTotal = sum(perFrame.map((f) => f.miss));
+  const missedByType = sum(perFrame.map((f) => f.missedByType));
+  // 静默丢候选：某类型渲染了 n 笔，却没有任何一笔被登记（也没出行）
+  const silentMiss = [];
+  for (const [type, n] of Object.entries(renderedTotal)) {
+    const rows = rowsByType[type] || 0;
+    const missed = missedByType[type] || 0;
+    if (rows + missed < n) silentMiss.push({ type, rendered: n, rows, missedObjects: missed });
+  }
+
+  // 文字样式：带描边/阴影的可见 Text（FR 的 print 行带不下这些）。Phaser 4 TextStyle
+  // 是平铺字段（shadowOffsetX/Y、shadowColor、shadowBlur、shadowStroke、shadowFill、
+  // strokeThickness）——没有 shadow 对象，判装饰用这些字段，以量到的为准。
+  let textDecorated = 0, textSample = null, textStyleRaw = null;
+  walkAll((o) => {
+    if (o.type !== "Text" || !o.visible) return;
+    const sty = o.style;
+    if (!textStyleRaw) textStyleRaw = { keys: Object.keys(sty).filter((k) => !k.startsWith("_")),
+      strokeThickness: sty.strokeThickness, shadowFill: sty.shadowFill, shadowStroke: sty.shadowStroke,
+      shadowOffsetX: sty.shadowOffsetX, shadowBlur: sty.shadowBlur };
+    const deco = sty.strokeThickness > 0 || !!sty.shadowFill || !!sty.shadowStroke;
+    if (!deco) return;
+    textDecorated++;
+    if (!textSample) textSample = { text: String(o.text).slice(0, 16), strokeThickness: sty.strokeThickness,
+      strokeColor: sty.stroke, shadowFill: sty.shadowFill, shadowStroke: sty.shadowStroke,
+      shadowOffset: [sty.shadowOffsetX, sty.shadowOffsetY], shadowBlur: sty.shadowBlur, shadowColor: sty.shadowColor,
+      fontSize: sty.fontSize, fontFamily: sty.fontFamily, color: sty.color };
+  });
+
+  // atlas 帧样本：带 frame 的 Image/Sprite，最多 4 个，优先收 trimmed 的（cut ≠ size 或 x/y ≠ 0）
+  const frameSamples = [];
+  walkAll((o) => {
+    if (!o.frame || !o.visible || !o.frame.source) return;
+    if (o.type !== "Image" && o.type !== "Sprite") return;
+    const fr = o.frame, src = fr.source[0] || fr.source;
+    const trimmed = fr.cutWidth !== fr.width || fr.cutHeight !== fr.height || fr.x !== 0 || fr.y !== 0;
+    const s = { type: o.type, name: fr.name, x: fr.x, y: fr.y, w: fr.width, h: fr.height,
+      cut: [fr.cutX, fr.cutY, fr.cutWidth, fr.cutHeight], rotated: fr.rotated, trimmed,
+      pivot: [fr.pivotX, fr.pivotY, fr.customPivot], src: [src.width, src.height],
+      origin: [o.originX, o.originY], scale: [o.scaleX, o.scaleY], wh: [o.width, o.height], dw: [o.displayWidth, o.displayHeight] };
+    if (!frameSamples.some((e) => e.name === s.name)) {
+      if (trimmed) frameSamples.unshift(s);
+      else if (frameSamples.length < 4) frameSamples.push(s);
+    }
+  });
+  const frameSample = frameSamples.slice(0, 4);
+
+  const frames = sess.entries.filter((e) => e.kind === "frame");
+  let expect = null;
+  if (ex) {
+    const gotAssets = frames[0].rows.filter(({ op }) => op === "asset")
+      .map(({ op, fields }) => renderLine(op, fields));
+    const ad = firstDiff(ex.assets, gotAssets);
+    const bad = expectRows.filter((r) => !r.ok);
+    expect = { frames: ex.frames, assetsOk: !ad, assetsDiff: ad ? { i: ad.i, want: ad.want, got: ad.got } : null,
+      bad: bad.length, badFrame: bad[0] ? bad[0].k : null, firstDiff: bad[0] ? bad[0].diff : null,
+      ok: bad.length === 0 && !ad };
+  }
+  const head = frames.slice(0, 3).map((f) => f.rows
+    .filter(({ op }) => op === "draw" || op === "print" || op === "rect")
+    .slice(0, 6).map(({ op, fields }) => renderLine(op, fields)));
+  const out = {
+    smoke: {
+      game: GAME, phaser: Phaser.VERSION,
+      renderer: game.renderer.type === Phaser.WEBGL ? "WEBGL" : String(game.renderer.type),
+      width: game.config.width, height: game.config.height, frames: FRAMES,
+      scenes: game.scene.getScenes(true).map((s) => s.scene.key),
+      rowsByOp, rowsByType, renderedTotal, unsupportedCounts: missTotal, missedByType, silentMiss, expect,
+      rndAtStart, rndTotal: rndCalls, rndPerFrame: perFrame.map((f) => f.rnd),
+      textDecorated, textSample, textStyleRaw, frameSample,
+      frameSample2: perFrame[1] || perFrame[0],
+      nodeCalls: cap.nodeCalls,
+      nodes: Object.keys(game.renderer.renderNodes._nodes).sort(),
+      crcOk: frames.every((f) => endOf(f).d_crc === recomputeDCrc(f)),
+      roundTrip: dumpText(sess) === text,
+      hash: crc32(text), lines: text.split("\n").length - 1,
+      perFrame,
+      head,
+    },
+    stream: text,
+  };
+  await fetch("/report", { method: "POST", body: JSON.stringify(out) });
+  await fetch("/done", { method: "POST" });
+}
+
+main().catch(async (e) => {
+  await fetch("/report", { method: "POST", body: JSON.stringify({ error: String(e && e.stack || e), diag: diag() }) });
+  await fetch("/done", { method: "POST" });
+});
+</script>
+</body>
+</html>

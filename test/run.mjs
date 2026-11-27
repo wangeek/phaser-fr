@@ -23,6 +23,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PAGE = process.argv[2] || "replay.html";
 const STREAM = process.argv[3] || "test/golden/l0_session.fr";
+const EXTRA = process.env.FR_QUERY ? "&" + process.env.FR_QUERY : "";   // 透传给页面的查询串
+const OUT_STREAM = process.env.FR_STREAM_OUT || "";   // 页面带回整条流时落盘到这
 
 const BROWSER = [
   process.env.FR_BROWSER,
@@ -48,13 +50,35 @@ if (!existsSync(PHASER_FILE)) {
   writeFileSync(PHASER_FILE, Buffer.from(await res.arrayBuffer()));
 }
 
+// 冒烟靶子（test/smoke/*）是官方示例游戏的原样拷贝，它们的资产不在本仓。
+// /assets/* 本地没有时从官方 CDN 取一次并缓存——与 Phaser 本体同一套"首次联网、
+// 之后离线"的口径。npm test 的四个验收页用不到它（资产都是页内合成）。
+const ASSET_CDN = process.env.FR_ASSET_CDN ?? "https://cdn.phaserfiles.com/v410/";
+const CDN_CACHE = path.join(tmpdir(), "fr_phaser_probe", "cdn");
+
+async function cdnAsset(pathname) {
+  const rel = decodeURIComponent(pathname.slice(1));
+  const root = path.resolve(CDN_CACHE);
+  const cached = path.resolve(root, rel);
+  if (!cached.startsWith(root + path.sep)) throw Object.assign(new Error("路径越界"), { code: "ENOENT" });
+  try { return await readFile(cached); } catch { /* 未缓存 */ }
+  const res = await fetch(ASSET_CDN + rel);
+  if (!res.ok) throw Object.assign(new Error("CDN " + res.status + " " + rel), { code: "ENOENT" });
+  const body = Buffer.from(await res.arrayBuffer());
+  mkdirSync(path.dirname(cached), { recursive: true });
+  writeFileSync(cached, body);
+  return body;
+}
+
 let doneResolve, report = null;
 const pageLogs = [];            // 页面送来的控制台/异常日志
 const served = [];              // 本服务实际响应过的请求（含状态码）
 const done = new Promise((r) => { doneResolve = r; });
 
 const TYPES = { ".html": "text/html; charset=utf-8", ".mjs": "text/javascript",
-  ".js": "text/javascript", ".fr": "text/plain; charset=utf-8" };
+  ".js": "text/javascript", ".fr": "text/plain; charset=utf-8",
+  ".json": "application/json", ".ttf": "font/ttf", ".frag": "text/plain",
+  ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".mp3": "audio/mpeg" };
 const server = createServer(async (req, res) => {
   const u = new URL(req.url, "http://127.0.0.1");
   try {
@@ -84,7 +108,12 @@ const server = createServer(async (req, res) => {
       res.end(body); return;
     }
     const ext = path.extname(file);
-    const body = await readFile(file);
+    let body;
+    try { body = await readFile(file); }
+    catch (e) {
+      if (e.code !== "ENOENT" || !u.pathname.startsWith("/assets/")) throw e;
+      body = await cdnAsset(u.pathname);
+    }
     served.push(`${u.pathname} → 200`);
     res.writeHead(200, { "content-type": TYPES[ext] || "application/octet-stream" });
     res.end(body);
@@ -100,12 +129,16 @@ const profile = mkdtempSync(path.join(tmpdir(), "phaser-fr-test-"));
 const child = spawn(BROWSER, [
   "--headless=new", "--no-first-run", "--no-default-browser-check",
   "--disable-extensions", "--disable-background-networking", "--mute-audio",
+  // 无头下 AudioContext 一出生就是 suspended，WebAudio 的 decodeAudioData 可能永不回调，
+  // 真游戏的 Preloader 会卡在 LOADING（Snowmen Attack 实测）。这条让音频上下文无需
+  // 手势就能启动——是驱动器的环境设置，不是改游戏。
+  "--autoplay-policy=no-user-gesture-required",
   `--user-data-dir=${profile}`,
-  `http://127.0.0.1:${port}/?fr=/${STREAM.replace(/\\/g, "/")}`,
+  `http://127.0.0.1:${port}/?fr=/${STREAM.replace(/\\/g, "/")}${EXTRA}`,
 ], { stdio: ["ignore", "pipe", "pipe"] });
 let stderr = "";
 child.stderr.on("data", (b) => { stderr += b.toString(); });
-const timer = setTimeout(doneResolve, 60000);
+const timer = setTimeout(doneResolve, 180000);
 await done;
 clearTimeout(timer);
 child.kill();
@@ -120,14 +153,50 @@ if (!report) {
 }
 if (report.error) {
   console.error("页面内异常：\n" + report.error);
+  if (report.diag) console.error("现场：\n" + JSON.stringify(report.diag, null, 1));
+  // 出错时把页面控制台也带上：Phaser 的加载失败走 console.error，没它只能猜
+  if (pageLogs.length) console.error("— 页面日志 —\n" + pageLogs.join("\n"));
   process.exit(1);
 }
 
 // 捕获页会把整条流带回来：指定了 FR_STREAM_OUT 就落盘，拿去喂主仓库的
 // python tools/fr_lint.py / fr_check.py 做跨实现交叉验证（主仓工具零改动）。
-if (report.stream && process.env.FR_STREAM_OUT) {
-  writeFileSync(process.env.FR_STREAM_OUT, report.stream);
-  console.log(`流已落盘 ${process.env.FR_STREAM_OUT}`);
+if (report.stream && OUT_STREAM) {
+  writeFileSync(OUT_STREAM, report.stream);
+  console.log(`流已落盘 ${OUT_STREAM}`);
+}
+
+// 冒烟页：量出来的东西按类打印（这是测量报告，不是通过/失败）
+if (report.smoke) {
+  const s = report.smoke;
+  const obj = (o) => JSON.stringify(o);
+  console.log(`SMOKE ${s.game}  Phaser ${s.phaser}  ${s.renderer}  ${s.frames} 帧  场景 ${s.scenes.join(" → ")}`);
+  console.log(`  出行合计        ${obj(s.rowsByOp)}`);
+  console.log(`  渲染对象合计    ${obj(s.renderedTotal)}`);
+  console.log(`  登记对象合计    ${obj(s.missedByType)}`);
+  console.log(`  unsupported     ${obj(s.unsupportedCounts)}`);
+  console.log(`  静默丢候选      ${s.silentMiss.length ? s.silentMiss.map((m) => `${m.type}(渲染 ${m.rendered}/出行 ${m.rows}/登记对象 ${m.missedObjects})`).join(", ") : "无"}`);
+  console.log(`  带描边/阴影文字 ${s.textDecorated} 个（样式原始字段 ${obj(s.textStyleRaw)}；样本 ${obj(s.textSample)}）`);
+  console.log(`  帧[1]样本       ${obj(s.frameSample2)}`);
+  console.log(`  atlas 帧样本    ${obj(s.frameSample)}`);
+  console.log(`  节点调用        ${obj(s.nodeCalls)}`);
+  console.log(`  自洽            d_crc 重算 ${s.crcOk ? "OK" : "FAIL"} / dumpText 逐字节 ${s.roundTrip ? "OK" : "FAIL"} / 流指纹 ${s.hash}`);
+  console.log(`  随机数          到达玩场景前 ${s.rndAtStart} 次 / 合计 ${s.rndTotal} 次（逐帧 ${JSON.stringify(s.rndPerFrame.slice(0, 12))}…）`);
+  if (s.perFrame && s.perFrame[0] && s.perFrame[0].dbg) {
+    console.log(`  逐帧诊断        ${JSON.stringify(s.perFrame.filter((f) => f.dbg).slice(28, 40).map((f) => [f.k, f.dbg.el, f.dbg.steps, f.dbg.wd, f.dbg.loopD, f.dbg.raw, f.dbg.x]))}`);
+  }
+  if (s.expect) {
+    const e = s.expect;
+    console.log(`${e.ok ? "OK  " : "FAIL"} 独立期望        前 ${e.frames} 帧（失配 ${e.bad}）资产行 ${e.assetsOk ? "OK" : "FAIL"}`
+      + (e.assetsDiff ? `\n       资产 第 ${e.assetsDiff.i} 行：应 ${e.assetsDiff.want}\n                     得 ${e.assetsDiff.got}` : "")
+      + (e.firstDiff ? `\n       帧 ${e.badFrame} 第 ${e.firstDiff.i} 行：应 ${e.firstDiff.want}\n                          得 ${e.firstDiff.got}` : ""));
+  } else {
+    console.log("---- 独立期望    （该靶子未写期望，只测量）");
+  }
+  console.log(`  首 3 帧首 6 行  ${obj(s.head)}`);
+  // 冒烟是测量报告，但两条硬不变量决定退出码：不许静默丢；写了期望的必须对上
+  const bad = s.silentMiss.length || (s.expect && !s.expect.ok) || !s.crcOk || !s.roundTrip;
+  process.exit(bad ? 1 : 0);
 }
 
 // 语义验收页：每条用例一行（名 + 期望 + 结果）

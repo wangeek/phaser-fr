@@ -37,6 +37,10 @@ import { dumpText } from "./session.mjs";
 const DRAW_NODES = ["SubmitterQuad", "FillRect", "StrokePath", "FillPath",
   "FillTri", "DrawLine", "FillCamera"];
 
+/** 只做聚合、自己不出行的对象类型：它们的 renderWebGLStep 只是把子对象送去渲染，
+ *  行由子对象出。帧末对账（endFrame）时跳过。 */
+const AGGREGATES = new Set(["Container", "Layer"]);
+
 export class Capture {
   /**
    * @param game     Phaser.Game
@@ -58,6 +62,10 @@ export class Capture {
     this.rows = [];               // 当前帧的 {op, fields}
     this.frameNo = -1;            // < 0 = 未在录
     this.unsupported = new Set();
+    this.unsupportedCounts = {};   // 原因 → 累计次数（Set 去重后看不出每帧丢了几笔）
+    this.missedObjects = new Set();   // 本帧至少丢过一笔的对象（按对象计，不被多笔绘制放大）
+    this._rendered = new Set();    // 本帧走过 renderWebGLStep 的对象（帧末对账用）
+    this._accounted = new Set();   // 本帧出过行的对象
     this.nodeCalls = {};          // 节点名 → 调用次数（诊断）
     this._inStroke = 0;           // >0 = 正在 StrokePath.run 内部（其 DrawLine 子调用归它）
     this._installed = false;
@@ -94,6 +102,8 @@ export class Capture {
             Capture._wrapped.add(p);
             const orig = p.renderWebGLStep;
             p.renderWebGLStep = function (...args) {
+              const c = Capture._active;
+              if (c && c.frameNo >= 0) c._rendered.add(this);   // 对象层记账：它渲染过了
               const prev = Capture._cur;
               Capture._cur = this;
               try { return orig.apply(this, args); }
@@ -149,7 +159,7 @@ export class Capture {
     if (name === "DrawLine" && this._inStroke) return;   // StrokePath 的子调用
     const go = args.find((a) => a && typeof a === "object"
       && typeof a.type === "string") || Capture._cur;
-    if (!go) { this.unsupported.add(name + ":无对象身份"); return; }
+    if (!go) { this._miss(name + ":无对象身份"); return; }
     try {
       if (name === "StrokePath") {
         if (go.type !== "Rectangle") throw new Error("形状未支持");
@@ -177,22 +187,43 @@ export class Capture {
         this._rowRectFill(go, LT, RB);
       }
     } catch (e) {
-      this.unsupported.add(go.type + ":" + (e && e.message || e));
+      this._miss(go.type + ":" + (e && e.message || e), go);
     }
+  }
+
+  /** 登记一笔"画了但没出行"：去重集合（报告用）+ 计数（每帧丢了几笔）+ 涉及对象
+   *  （一个 Graphics/Grid 对象一笔绘制可能是几十次节点调用，按对象计才不被放大）。 */
+  _miss(reason, go) {
+    this.unsupported.add(reason);
+    this.unsupportedCounts[reason] = (this.unsupportedCounts[reason] || 0) + 1;
+    if (go) this.missedObjects.add(go);
+  }
+
+  /** 产行。行对象带 type（来源对象类型，仅诊断用；renderLine / dumpText 不读它）。 */
+  _push(op, fields, go) {
+    this.rows.push({ op, fields, type: go.type });
+    this._accounted.add(go);
   }
 
   /** 带纹理对象 → draw 行。锚点语义：FR 的 (x,y) 是图上 (ox,oy) 落的点；
    *  Phaser 的 (x,y) 恰好也是这个点（原点即锚点），到屏幕层表现为
-   *  锚点 = 屏幕左上角 + 原点 × 有效缩放（有效缩放含相机 zoom）。 */
+   *  锚点 = 屏幕左上角 + 原点 × 有效缩放（有效缩放含相机 zoom）。
+   *
+   *  帧的几何字段是 Phaser 4 源码口径（Frame.setSize / setTrim，勿凭记忆）：
+   *  `cutX/cutY/cutWidth/cutHeight` = 源图里的矩形（真正画的那块）；`x/y` = trim
+   *  偏移；`width/height` = **裁后**尺寸（== cut）；未裁的逻辑尺寸只在
+   *  `data.sourceSize`。原点按未裁尺寸算，ox/oy 相对**切片**左上角计（LÖVE 同义）：
+   *  原点 × 未裁尺寸 − trim 偏移。整帧（== 源图）→ quad 0；否则发 quad 资产
+   *  （LÖVE newQuad(x,y,w,h,sw,sh)，sw/sh = 源图尺寸）。 */
   _rowImage(go, LT, RB) {
-    const tex = this._assetOf(go);
-    const { fw, fh } = frameSize(go);
-    const sx = (RB[0] - LT[0]) / fw, sy = (RB[1] - LT[1]) / fh;
-    const ox = (go.originX ?? 0) * fw, oy = (go.originY ?? 0) * fh;
-    this.rows.push({ op: "draw", fields: {
-      tex, quad: 0, x: LT[0] + ox * sx, y: LT[1] + oy * sy, rot: 0,
+    const { tex, quad, fr } = this._textureOf(go);
+    const un = (fr.data && fr.data.sourceSize) ? fr.data.sourceSize : { w: fr.width, h: fr.height };
+    const sx = (RB[0] - LT[0]) / fr.cutWidth, sy = (RB[1] - LT[1]) / fr.cutHeight;
+    const ox = (go.originX ?? 0) * un.w - fr.x, oy = (go.originY ?? 0) * un.h - fr.y;
+    this._push("draw", {
+      tex, quad, x: LT[0] + ox * sx, y: LT[1] + oy * sy, rot: 0,
       sx, sy, ox, oy, color: tintOf(go),
-    } });
+    }, go);
   }
 
   /** Text → print 行（左上角 = LT + 原点 × 缩放）。 */
@@ -204,10 +235,10 @@ export class Capture {
     const { fw, fh } = frameSize(go);
     const sx = (RB[0] - LT[0]) / fw, sy = (RB[1] - LT[1]) / fh;
     const ox = (go.originX ?? 0) * fw, oy = (go.originY ?? 0) * fh;
-    this.rows.push({ op: "print", fields: {
+    this._push("print", {
       font, text: go.text, x: LT[0] + ox * sx, y: LT[1] + oy * sy, rot: 0,
       sx, sy, color: cssColor(go.style.color),
-    } });
+    }, go);
   }
 
   /** 填充的 Rectangle → rect 行（只认 Rectangle：它就是 FR 的 rect）。
@@ -216,10 +247,10 @@ export class Capture {
   _rowRectFill(go, LT, RB) {
     if (go.type !== "Rectangle") throw new Error("形状未支持");
     if (!go.isFilled) throw new Error("FillRect 但对象未填充");
-    this.rows.push({ op: "rect", fields: {
+    this._push("rect", {
       mode: 0, x: LT[0], y: LT[1], w: RB[0] - LT[0], h: RB[1] - LT[1],
       rx: 0, ry: 0, width: go.lineWidth || 1, color: fillOf(go),
-    } });
+    }, go);
   }
 
   /** 描边的 Rectangle → rect 行。几何来自 StrokePath 参数里的**变换节点**
@@ -235,34 +266,46 @@ export class Capture {
     if (!(Math.abs(a) > 0 && Math.abs(d) > 0)) throw new Error("描边缩放为零");
     const w = go.width * Math.abs(a), h = go.height * Math.abs(d);
     const lw = typeof args[3] === "number" && args[3] > 0 ? args[3] : (go.lineWidth || 1);
-    this.rows.push({ op: "rect", fields: {
+    this._push("rect", {
       mode: 1, x: m[4] - w / 2, y: m[5] - h / 2, w, h,
       rx: 0, ry: 0, width: lw, color: strokeOf(go),
-    } });
+    }, go);
   }
 
-  /** 纹理 → 流内资产号（同源复用）。只认覆盖整张源图的帧（atlas 切片要
-   *  quad 资产，v0 不做——如实拒绝，不拿切片尺寸冒充整图）。 */
-  _assetOf(go) {
-    const key = go.frame ? go.frame.texture.key : (go.texture && go.texture.key);
-    if (!key) throw new Error("无纹理键");
-    const tex = this.game.textures.get(key);
-    const src = tex && tex.source && tex.source[0];
+  /** 对象的帧 → { tex: 图像资产号, quad: quad 资产号（整帧 = 0）, fr, src }（同源复用）。
+   *  图像资产按纹理键登记（尺寸 = 源图），quad 资产按（纹理键, 帧名）登记。
+   *  旋转帧（Texture Packer 的 rotated）没有等价的 LÖVE quad 表达，v0 拒绝。 */
+  _textureOf(go) {
     const fr = go.frame;
-    if (!src || !fr) throw new Error("无源图");
-    if (fr.x !== 0 || fr.y !== 0 || fr.width !== src.width || fr.height !== src.height) {
-      throw new Error("atlas 切片未支持");
+    const key = fr && fr.texture && fr.texture.key;
+    const tex = key && this.game.textures.get(key);
+    const src = tex && tex.source && (tex.source[fr.sourceIndex] || tex.source[0]);
+    if (!key || !fr || !src || !(src.width > 0 && src.height > 0)) throw new Error("无源图");
+    const whole = fr.cutX === 0 && fr.cutY === 0 && fr.x === 0 && fr.y === 0
+      && fr.cutWidth === src.width && fr.cutHeight === src.height;
+    let texId = this.assets.get("img:" + key);
+    if (!texId) {
+      texId = this.assets.size + 1;
+      this.assets.set("img:" + key, texId);
+      // 载荷：v0 不取真字节（浏览器里读回 ImageBitmap 像素是另一件事）；
+      // 记一个 1 字节占位，尺寸是真的——回放器按声明尺寸合成纹理。
+      this.assetRows.push({ op: "asset", fields: {
+        kind: 0, id: texId, w: src.width, h: src.height, data: new Uint8Array([0]),
+      } });
     }
-    let id = this.assets.get(key);
-    if (id) return id;
-    id = this.assets.size + 1;
-    this.assets.set(key, id);
-    // 载荷：v0 不取真字节（浏览器里读回 ImageBitmap 像素是另一件事）；
-    // 记一个 1 字节占位，尺寸是真的——回放器按声明尺寸合成纹理。
-    this.assetRows.push({ op: "asset", fields: {
-      kind: 0, id, w: src.width, h: src.height, data: new Uint8Array([0]),
-    } });
-    return id;
+    if (whole) return { tex: texId, quad: 0, fr, src };
+    if (fr.rotated) throw new Error("旋转帧未支持");
+    const qk = "quad:" + key + "/" + fr.name;
+    let quadId = this.assets.get(qk);
+    if (!quadId) {
+      quadId = this.assets.size + 1;
+      this.assets.set(qk, quadId);
+      this.assetRows.push({ op: "asset", fields: {
+        kind: 2, id: quadId, x: fr.cutX, y: fr.cutY, w: fr.cutWidth, h: fr.cutHeight,
+        sw: src.width, sh: src.height,
+      } });
+    }
+    return { tex: texId, quad: quadId, fr, src };
   }
 
   /** 文字样式 → 字体资产号。size = 字号 × resolution：Phaser 按 size×resolution
@@ -288,12 +331,22 @@ export class Capture {
   beginFrame(no) {
     this.frameNo = no;
     this.rows = [];
+    this.missedObjects = new Set();
+    this._rendered = new Set();
+    this._accounted = new Set();
     this._wrapGameObjects();                        // 幂等：收运行期新类型
     this.rows.push({ op: "clear", fields: { color: this._bg } });
   }
 
-  /** 结束一帧，返回该帧（dt / 绘制行 / s_crc / d_crc）。 */
+  /** 结束一帧，返回该帧（dt / 绘制行 / s_crc / d_crc）。帧末在对象层对账：
+   *  渲染过、却既没出行也没登记的对象 → 登记"渲染节点未覆盖"。这条让"静默丢"
+   *  在结构上不可能——不管 Phaser 以后把哪种对象接到哪个节点上（Snowmen 的 Shader
+   *  就是这样被抓到的：它走的节点不在节点层清单里）。 */
   endFrame(dt) {
+    for (const go of this._rendered) {
+      if (this._accounted.has(go) || this.missedObjects.has(go) || AGGREGATES.has(go.type)) continue;
+      this._miss(go.type + ":渲染节点未覆盖", go);
+    }
     const drawn = this.rows;
     // s_crc：FR 里是"注册状态根子图"的 CRC（LÖVE 侧遍历 Lua 堆）。浏览器侧
     // 没有 Lua 堆，v0 **固定记 0**——如实说明，不是假装算过。d_crc 是真算的。
