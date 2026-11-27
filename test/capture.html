@@ -51,6 +51,7 @@ const RECT = { x: 200, y: 40, w: 32, h: 16, color: 0x00ff00 };
 const RECT2 = { x: 260, y: 40, w: 24, h: 48, lw: 2, color: 0xff00ff };
 const RECT3 = { x: 300, y: 120, w: 20, h: 10, fill: 0x0000ff, lw: 1, stroke: 0xffffff };
 const TEXT = { x: 40, y: 90, s: "HP 87", px: 16 };
+const ROT = { x: 220, y: 180, rot: Math.PI / 4 };   // 旋转图：验 §7.1 分解
 const CTR = { x: 120, y: 160, rect: { dx: 10, w: 16, h: 8, color: 0xff8000 },
   img: { dx: -20 } };               // 容器：子对象坐标相对容器，相机滚动只扣一次
 const PXW = 4, PXH = 2;                 // 测试纹理尺寸（纯白）
@@ -75,6 +76,7 @@ class World extends Phaser.Scene {
     this.add.rectangle(RECT3.x, RECT3.y, RECT3.w, RECT3.h, RECT3.fill).setName("rect3")
       .setStrokeStyle(RECT3.lw, RECT3.stroke);
     this.add.text(TEXT.x, TEXT.y, TEXT.s, { font: TEXT.px + "px monospace" }).setName("text");
+    this.add.image(ROT.x, ROT.y, "px").setName("rot").setRotation(ROT.rot);
     this.add.graphics().fillStyle(0x0000ff, 1).fillCircle(80, 120, 10).setName("gfx");
     this.add.container(CTR.x, CTR.y, [
       this.add.rectangle(CTR.rect.dx, 0, CTR.rect.w, CTR.rect.h, CTR.rect.color).setName("crect"),
@@ -147,6 +149,9 @@ function expectedRows(k) {
       + `${f(RECT3.w)} ${f(RECT3.h)} 0.000000 0.000000 ${f(RECT3.lw)} 255 255 255 255`,
     `print 2 "${TEXT.s}" ${f(TEXT.x - SX)} ${f(TEXT.y - SY)} 0.000000 1.000000 `
       + `1.000000 255 255 255 255`,
+    // 旋转图：§7.1 语义下 (x,y) 仍是"图上 (ox,oy) 落的点"= (对象位置 − 相机滚动)
+    `draw 1 0 ${f(ROT.x - SX)} ${f(ROT.y - SY)} ${f(ROT.rot)} 1.000000 1.000000 `
+      + `${f(PXW / 2)} ${f(PXH / 2)} 255 255 255 255`,
     `rect 0 ${f(CTR.x + CTR.rect.dx - CTR.rect.w / 2 - SX)} ${f(CTR.y - CTR.rect.h / 2 - SY)} `
       + `${f(CTR.rect.w)} ${f(CTR.rect.h)} 0.000000 0.000000 1.000000 255 128 0 255`,
     `draw 1 0 ${f(CTR.x + CTR.img.dx - SX)} ${f(CTR.y - SY)} 0.000000 1.000000 1.000000 `
@@ -160,6 +165,48 @@ function firstDiff(want, got) {
     if (want[i] !== got[i]) return { i, want: want[i] ?? null, got: got[i] ?? null };
   }
   return null;
+}
+
+/** 行比较：`rot≠0` 的 draw 行允许 float32 容差。
+ *
+ *  原因（实测，勿当 bug）：`SubmitterQuad` 的 quad 是 Float32Array，四个角是**乘完
+ *  尺寸之后**才舍入的，相对误差被尺寸放大（4×2 的图旋转后宽度读作 4.000004，反推
+ *  sx = 1.000001）。参数级判据正好敏感在这一位，所以旋转行的 x,y,rot,sx,sy,ox,oy
+ *  用 2e-6 容差比，其余字段仍逐字节相等。要更精确只有走世界矩阵（同一 float32，
+ *  但误差不被尺寸放大）再补相机参数——留给后续，不在这里假装精确。 */
+const TOL = 2e-6;
+const FLOAT_TOKENS = [3, 4, 5, 6, 7, 8, 9];      // draw 行里 x,y,rot,sx,sy,ox,oy 的下标
+/** 单行比较，返回 null（相等）或第一处差异 {i, want, got}（容差与字段一并给出，
+ *  报告里能直接看出"是精度差还是真错"）。 */
+function rowDiff(want, got) {
+  if (want === got) return null;
+  if (!want || !got) return { i: -1, want: want ?? null, got: got ?? null };
+  const w = want.split(" "), g = got.split(" ");
+  if (w.length !== g.length || w[0] !== g[0]) {
+    return { i: 0, want: want, got: got };
+  }
+  const tol = (w[0] === "draw" && Number(w[5]) !== 0) ? TOL : 0;
+  for (let i = 0; i < w.length; i++) {
+    if (w[i] === g[i]) continue;
+    if (tol && FLOAT_TOKENS.includes(i)
+        && Math.abs(parseFloat(w[i]) - parseFloat(g[i])) <= tol) continue;
+    return { i, want: want, got: got, field: i,
+      delta: tol ? +(parseFloat(g[i]) - parseFloat(w[i])).toExponential(3) : null };
+  }
+  return null;
+}
+function rowEq(want, got) { return rowDiff(want, got) === null; }
+/** 逐行（含长度差）找第一处差异，报告用：{ row, field, want, got, delta }。 */
+function firstRowDiff(want, got) {
+  const n = Math.max(want.length, got.length);
+  for (let i = 0; i < n; i++) {
+    if (i >= want.length || i >= got.length) {
+      return { row: i, field: -1, want: want[i] ?? null, got: got[i] ?? null };
+    }
+    const d = rowDiff(want[i], got[i]);
+    if (d) return { row: i, field: d.field === undefined ? -1 : d.field, want: d.want, got: d.got, delta: d.delta };
+  }
+  return { row: -1, field: -1, want: null, got: null };
 }
 
 async function captureRun(sc) {
@@ -246,12 +293,13 @@ async function main() {
   let geoBad = 0, crcBad = 0, firstGeo = null, firstCrc = null;
   for (const f of frames) {
     const want = expectedRows(f.no), got = drawRows(f);
-    const same = got.length === want.length && got.every((l, i) => l === want[i]);
-    if (!same) { geoBad++; firstGeo = firstGeo || { no: f.no, ...firstDiff(want, got), got }; }
+    const same = got.length === want.length && got.every((l, i) => rowEq(want[i], l));
+    if (!same) { geoBad++; firstGeo = firstGeo || { no: f.no, ...(firstRowDiff(want, got)), got }; }
     if (endOf(f).d_crc !== recomputeDCrc(f)) { crcBad++; firstCrc = firstCrc || f.no; }
   }
   check(geoBad === 0, "C1 绘制行 == 独立期望（逐帧逐行）", `${frames.length} 帧`,
-    firstGeo ? `帧 ${firstGeo.no} 第 ${firstGeo.i} 行：应 ${firstGeo.want} 得 ${firstGeo.got}\n全部：${firstGeo.got.join(" | ")}` : "");
+    firstGeo ? `帧 ${firstGeo.no} 第 ${firstGeo.row} 行（字段 ${firstGeo.field}${firstGeo.delta ? " 差 " + firstGeo.delta : ""}）：`
+      + `应 ${firstGeo.want} 得 ${firstGeo.got}` : "");
   check(crcBad === 0, "C2a 流内 d_crc == 重算", "", firstCrc === null ? "" : "帧 " + firstCrc);
   check(dumpText(session) === r1.text, "C2b parseText→dumpText 逐字节相等");
 

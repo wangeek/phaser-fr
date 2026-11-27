@@ -111,14 +111,23 @@ Phaser 4 的渲染是**渲染节点图**（`renderer.renderNodes._nodes`），�
 | 行 | 来源 | 备注 |
 |---|---|---|
 | `clear` | `game.config.backgroundColor` | 每帧第一行；Phaser Color 的 r/g/b/a 都是 0–255（实测） |
-| `draw` | Image / Sprite | 整帧与 atlas 帧都支持：帧 ≠ 源图时发 `asset quad`；锚点含 trim 与原点；旋转未支持（如实拒绝） |
+| `draw` | Image / Sprite | 整帧与 atlas 帧都支持：帧 ≠ 源图时发 `asset quad`；**旋转支持**（从 quad 四角按主仓规范 §7.1 / D18 分解出 `rot/sx/sy`）；剪切/退化不近似，发 `err` |
 | `print` | Text | 字体尺寸 = style.fontSize；颜色 = style.color；带 tint 拒绝 |
 | `rect` 0 | Rectangle 填充 | `FillRect` 节点的 quad |
 | `rect` 1 | Rectangle 描边 | `StrokePath` 节点的**变换矩阵**（平移 = 屏幕中心、a/d = 有效缩放）+ 对象宽高；该节点的 quad 是上一个对象的（过期），不能用 |
 
-不支持的**不静默丢**（三道闸）：绘制时拒绝的进 `unsupported`；帧末在**对象层对账**，
-渲染过却既没出行也没登记的对象一律登记 `渲染节点未覆盖`。Graphics 路径、旋转对象、
-Shader、相机底色（`FillCamera`）都在此类。验收据此判 FAIL——"已知"不等于"放行"。
+不支持的**不静默丢**（三道闸）：绘制时拒绝的进 `unsupported`；**同时 `err` 写进流**
+（`err "draw:unsupported …"`，每帧每类一行——缺口只留在进程内集合里，流本身就看不出
+这一笔丢了，判据也就无从发现）；帧末在**对象层对账**，渲染过却既没出行也没登记的对象
+一律登记 `渲染节点未覆盖`。Graphics 路径、Shader、相机底色（`FillCamera`）都在此类。
+验收据此判 FAIL——"已知"不等于"放行"。
+
+**旋转的精度边界（实测，勿当 bug）**：`SubmitterQuad` 的 quad 是 `Float32Array`，四角是
+**乘完尺寸之后**才舍入的，相对误差被尺寸放大——4×2 的图旋转后宽度读作 `4.000004`，反推
+`sx=1.000001`。所以旋转行的 `sx/sy` 在 `%.6f` 第 6 位带 ~1e-6 噪声，本仓验收对该行用 2e-6
+容差（其余字段仍逐字节比）。试过优先取参数里的变换节点 `matrix` 但否决了：容器子图那笔
+的参数里那个 matrix 是**父容器的局部矩阵**（算出的 x 多出容器偏移），而顶层对象又没有
+matrix——quad 是唯一始终等于最终屏幕几何的来源。
 
 `s_crc` 固定记 0：FR 里它是 Lua 堆状态根的 CRC，浏览器侧没有 Lua 堆——如实说明，不是假装算过。
 `d_crc` 是真算的。资产载荷是 1 字节占位、尺寸是真的（浏览器里读回像素是另一件事，回放器按声明尺寸合成纹理）。

@@ -28,7 +28,7 @@
 // 虚拟时钟配方控制，见 stepper.mjs。s_crc 固定记 0（浏览器侧没有 Lua 堆——
 // 如实说明，不是假装算过）；d_crc 是真算的。
 
-import { renderLine, crc32, TBL_SHA256 } from "./codec.mjs";
+import { renderLine, crc32, isDrawOp, TBL_SHA256 } from "./codec.mjs";
 import { dumpText } from "./session.mjs";
 
 /** 节点层要包的"绘制提交"节点（存在才包）。SubmitterQuad / FillRect / StrokePath
@@ -40,6 +40,11 @@ const DRAW_NODES = ["SubmitterQuad", "FillRect", "StrokePath", "FillPath",
 /** 只做聚合、自己不出行的对象类型：它们的 renderWebGLStep 只是把子对象送去渲染，
  *  行由子对象出。帧末对账（endFrame）时跳过。 */
 const AGGREGATES = new Set(["Container", "Layer"]);
+
+/** 规格 §7.1：两列正交残差超过它即判为剪切（float32 复合变换噪声量级 [待实测]）。 */
+const SHEAR_EPS = 1e-5;
+/** 规格 §7.1：|rot| 小于它必须写 0（否则 :px 档 rot=0 的尾部省略永不命中）。 */
+const ROT_EPS = 1e-6;
 
 export class Capture {
   /**
@@ -66,6 +71,7 @@ export class Capture {
     this.missedObjects = new Set();   // 本帧至少丢过一笔的对象（按对象计，不被多笔绘制放大）
     this._rendered = new Set();    // 本帧走过 renderWebGLStep 的对象（帧末对账用）
     this._accounted = new Set();   // 本帧出过行的对象
+    this._erred = new Set();       // 本帧已发的 err 载荷（每类去重一行）
     this.nodeCalls = {};          // 节点名 → 调用次数（诊断）
     this._inStroke = 0;           // >0 = 正在 StrokePath.run 内部（其 DrawLine 子调用归它）
     this._installed = false;
@@ -176,13 +182,9 @@ export class Capture {
       if (!quad) throw new Error("无几何");
       // 实测角序：左上 → 左下 → 右下 → 右上
       const LT = [quad[0], quad[1]], RB = [quad[4], quad[5]];
-      // 轴对齐才成立（对象/父容器/相机任一处有旋转都到这里）
-      if (Math.abs(quad[2] - quad[0]) > 1e-6 || Math.abs(quad[7] - quad[1]) > 1e-6) {
-        throw new Error("旋转未支持");
-      }
       if (name === "SubmitterQuad") {
         if (go.type === "Text") this._rowText(go, LT, RB);
-        else this._rowImage(go, LT, RB);
+        else this._rowImage(go, quad);           // 图像可能带旋转：从四角分解
       } else {
         this._rowRectFill(go, LT, RB);
       }
@@ -192,11 +194,19 @@ export class Capture {
   }
 
   /** 登记一笔"画了但没出行"：去重集合（报告用）+ 计数（每帧丢了几笔）+ 涉及对象
-   *  （一个 Graphics/Grid 对象一笔绘制可能是几十次节点调用，按对象计才不被放大）。 */
+ *  （一个 Graphics/Grid 对象一笔绘制可能是几十次节点调用，按对象计才不被放大）。
+ *  同时**把 err 写进流**（规格 §7.1 / §5.2 纪律）：缺口只留在进程内集合里，
+ *  流本身就看不出这一笔丢了——判据也就无从发现。每帧每类去重一行（err 属 log
+ *  段、不进 d_crc，不影响既有判据与 golden）。 */
   _miss(reason, go) {
     this.unsupported.add(reason);
     this.unsupportedCounts[reason] = (this.unsupportedCounts[reason] || 0) + 1;
     if (go) this.missedObjects.add(go);
+    const what = "draw:unsupported " + reason;
+    if (!this._erred.has(what)) {
+      this._erred.add(what);
+      this.rows.push({ op: "err", fields: { what } });
+    }
   }
 
   /** 产行。行对象带 type（来源对象类型，仅诊断用；renderLine / dumpText 不读它）。 */
@@ -206,22 +216,47 @@ export class Capture {
   }
 
   /** 带纹理对象 → draw 行。锚点语义：FR 的 (x,y) 是图上 (ox,oy) 落的点；
-   *  Phaser 的 (x,y) 恰好也是这个点（原点即锚点），到屏幕层表现为
-   *  锚点 = 屏幕左上角 + 原点 × 有效缩放（有效缩放含相机 zoom）。
+   *  Phaser 的 (x,y) 恰好也是这个点（原点即锚点）。
    *
    *  帧的几何字段是 Phaser 4 源码口径（Frame.setSize / setTrim，勿凭记忆）：
    *  `cutX/cutY/cutWidth/cutHeight` = 源图里的矩形（真正画的那块）；`x/y` = trim
    *  偏移；`width/height` = **裁后**尺寸（== cut）；未裁的逻辑尺寸只在
    *  `data.sourceSize`。原点按未裁尺寸算，ox/oy 相对**切片**左上角计（LÖVE 同义）：
    *  原点 × 未裁尺寸 − trim 偏移。整帧（== 源图）→ quad 0；否则发 quad 资产
-   *  （LÖVE newQuad(x,y,w,h,sw,sh)，sw/sh = 源图尺寸）。 */
-  _rowImage(go, LT, RB) {
-    const { tex, quad, fr } = this._textureOf(go);
+   *  （LÖVE newQuad(x,y,w,h,sw,sh)，sw/sh = 源图尺寸）。
+   *
+   *  几何只从 **quad 四角**分解（规格 §5.1 的 a,b,c,d,τ 由四角反推）：quad 是最终屏幕
+   *  几何，语义恒定。**不要**优先取参数里的变换节点 matrix——容器子图那笔的参数里
+   *  那个 matrix 是**父容器的局部矩阵**（实测：用它算出的 x 比屏幕位置多出容器偏移
+   *  32,21），而顶层对象又没有 matrix，`SubmitterQuad` 参数形状随对象而变。
+   *  代价：quad 是 Float32Array 且四角是乘完尺寸后才舍入的，旋转对象的 sx/sy 在
+   *  %.6f 第 6 位带 ~1e-6 噪声（4×2 的图读作 4.000004 → sx=1.000001）。如实记录，
+   *  不抹平。 */
+  _rowImage(go, quad) {
+    const { tex, quad: qid, fr } = this._textureOf(go);
     const un = (fr.data && fr.data.sourceSize) ? fr.data.sourceSize : { w: fr.width, h: fr.height };
-    const sx = (RB[0] - LT[0]) / fr.cutWidth, sy = (RB[1] - LT[1]) / fr.cutHeight;
     const ox = (go.originX ?? 0) * un.w - fr.x, oy = (go.originY ?? 0) * un.h - fr.y;
+    const qw = fr.cutWidth, qh = fr.cutHeight;
+    // 四角（实测角序）：LT(0,1) → LB(2,3) → RB(4,5) → RT(6,7)
+    const L = [quad[0], quad[1]], B = [quad[2], quad[3]], R = [quad[4], quad[5]];
+    const a = (R[0] - B[0]) / qw, b = (R[1] - B[1]) / qw;
+    const c = (B[0] - L[0]) / qh, d = (B[1] - L[1]) / qh;
+    const n0 = Math.hypot(a, b), n1 = Math.hypot(c, d);
+    const det = a * d - b * c;
+    if (!(n0 > 1e-9) || !(n1 > 1e-9) || !(Math.abs(det) > 1e-12)) {
+      throw new Error("affine:degenerate");
+    }
+    const ortho = Math.abs(a * c + b * d) / (n0 * n1);
+    if (ortho > SHEAR_EPS) {
+      throw new Error("affine:shear " + ortho.toFixed(6));
+    }
+    const rot = Math.atan2(b, a);
+    const sx = n0, sy = det / n0;
+    // 支点：局部 (ox,oy) 落在 τ + A·(ox,oy)（§5.1 的 x = τx + a·ox + c·oy）
+    const x = L[0] + a * ox + c * oy;
+    const y = L[1] + b * ox + d * oy;
     this._push("draw", {
-      tex, quad, x: LT[0] + ox * sx, y: LT[1] + oy * sy, rot: 0,
+      tex, quad: qid, x, y, rot: Math.abs(rot) < ROT_EPS ? 0 : rot,
       sx, sy, ox, oy, color: tintOf(go),
     }, go);
   }
@@ -334,6 +369,7 @@ export class Capture {
     this.missedObjects = new Set();
     this._rendered = new Set();
     this._accounted = new Set();
+    this._erred = new Set();
     this._wrapGameObjects();                        // 幂等：收运行期新类型
     this.rows.push({ op: "clear", fields: { color: this._bg } });
   }
@@ -350,7 +386,11 @@ export class Capture {
     const drawn = this.rows;
     // s_crc：FR 里是"注册状态根子图"的 CRC（LÖVE 侧遍历 Lua 堆）。浏览器侧
     // 没有 Lua 堆，v0 **固定记 0**——如实说明，不是假装算过。d_crc 是真算的。
-    const d = crc32(drawn.map(({ op, fields }) => renderLine(op, fields)).join("\n"));
+    // d_crc = 当帧**绘制行**（out 段、非增量）的 CRC32——口径与主仓 fr_lint /
+    // session.recomputeDCrc 一致。err 属 log 段，不进 d_crc（加 err 落流后若不过滤
+    // 就会出现"流内 d_crc ≠ 重算"）。
+    const d = crc32(drawn.filter(({ op }) => isDrawOp(op))
+      .map(({ op, fields }) => renderLine(op, fields)).join("\n"));
     const frame = { kind: "frame", no: this.frameNo, rows: [
       { op: "dt", fields: { val: dt } }, ...drawn,
       { op: "s_crc", fields: { crc: 0 } }, { op: "d_crc", fields: { crc: d } },
