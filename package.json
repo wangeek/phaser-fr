@@ -1,6 +1,6 @@
 {
   "name": "phaser-fr",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "FR 帧流在 Phaser（web 2D）上的前端：把绘制调用记成可判据的文本流，并回放它",
   "type": "module",
   "private": true,

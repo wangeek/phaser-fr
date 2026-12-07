@@ -1,45 +1,82 @@
-# phaser-fr —— FR 帧流在 Phaser（web 2D）上的前端
+# phaser-fr —— Phaser 的 FR 帧流捕获与回放前端
 
-> 这是 **[AgentLove2d](https://github.com/wangeek/AgentLove2d) FR 工具链**的一个**前端**，
-> 不是独立格式。FR 是什么、流长什么样、判据怎么写，都以主仓库为准。
+> **这是 FR 工具链的 web 前端（宿主 = [Phaser](https://phaser.io) 4），不是独立格式。**
+> FR 是什么、流长什么样、判据怎么写、工具族怎么用，都以主仓库
+> **[wangeek/AgentLove2d](https://github.com/wangeek/AgentLove2d)** 为准。
+>
+> 本仓库只放**前端**改动：从 Phaser 捕获成流、把流回放进 Phaser。要用 FR 做验证，
+> 请从主仓库入手；产出的流直接喂主仓库工具（格式相同，工具零改动）。
 
 FR 的思路一句话：**在引擎边界把"这一帧画了什么"记成文本行，用符号比较代替看图**——
 于是"改一处代码有没有改坏"可以用 diff 和断言回答，而不用截图猜。
 
-本仓库做的事：让 **Phaser 游戏**也能产出、回放这种文本流。
+---
 
-## 现在的状态（说清边界，别指望没有的东西）
+## 它做什么
 
-**v0.1 已交付：编解码 + 捕获 + 回放 + 各自的验收页。** 零 npm 依赖（纯 ESM，`node >= 18`），
-验收需要一个 Chromium 系浏览器（无头跑）。
+给 Phaser 游戏装上捕获器、把游戏循环钉进虚拟时钟，运行就被逐帧录成一份**文本流**
+（`.fr`）：每帧记录步长、底色、绘制调用、状态校验和。
 
-```bash
-npm test                      # 四段：conformance / semantics / replay / capture
-npm run test:known-gaps       # 全 op 流回放：目前因 scissor 判 FAIL（见下）
+```js
+import { Capture } from "./src/capture.mjs";
+import { makeStepper, STEP_MS } from "./src/stepper.mjs";
+const st = await makeStepper(game);          // 停 rAF，钉虚拟时钟（见 stepper.mjs 头注释）
+const cap = new Capture(game, { seed: 1 });  // 须在首帧渲染前 install
+cap.install();
+for (let k = 0; k < N; k++) { cap.beginFrame(k); st.step(); cap.endFrame(STEP_MS / 1000); }
+const text = cap.toText();                   // canonical .fr
 ```
 
-没装 `npm install` 也不需要。Phaser 4.2.1 第一次跑时从 jsDelivr 取一次，缓存在系统临时目录。
+录出来的流长这样（节选一帧）：
+
+```
+frame 0
+dt 0.016667
+asset image 1 4 2 00
+clear 0 0 0 255
+draw 1 0 30.000000 20.000000 0.000000 1.000000 1.000000 2.000000 1.000000 255 255 255 255
+print 2 "HP 87" 30.000000 70.000000 0.000000 1.000000 1.000000 255 255 255 255
+s_crc 0
+d_crc 4097032936
+```
+
+游戏只要自身是确定性的（随机数有固定种子、不读墙钟），两条流的绘制行便**逐字节相同**；
+于是"游戏画了什么"变成可以用 diff、grep、锚行断言回答的东西——给 AI agent 做验证用，
+不靠看截图，靠读符号行。
+
+## 验收
+
+`npm test` 四段，零 npm 依赖（纯 ESM，`node >= 18`），需一个 Chromium 系浏览器（无头跑）。
+Phaser 4.2.1 第一次跑时从 jsDelivr 取一次，缓存在系统临时目录。
+
+```bash
+npm test                      # conformance / semantics / replay / capture
+npm run test:known-gaps       # 全 op 流回放：目前因 scissor 判 FAIL（见"已知缺口"）
+```
 
 | 验收页 | 验什么 | 判据 |
 |---|---|---|
 | `conformance.mjs` | JS 编解码 vs 主仓 golden 流 | 逐行 round-trip 逐字节、每帧 d_crc 重算 |
 | `test/semantics.html` | 回放器各 op 的语义 | 锚点/缩放/quad 切片/tint/rect/line 解码/scissor 登记/rt，11 条 |
 | `test/replay.html` | 回放器执行 vs 流 | 每帧 executed == 流的绘制行（逐行按序）、d_crc、无漏 op |
-| `test/capture.html` | **捕获器产出的流可信** | 见下表，8 条 |
+| `test/capture.html` | **捕获器产出的流可信** | 8 条，见下 |
 
-### 捕获验收（`test/capture.html`）验的不是"流能生成"，是生成的可信
-
-| 判据 | 内容 |
-|---|---|
-| C1 | 逐帧：捕获的绘制行 == **独立手算**的期望行（按场景配置算，与捕获器零共享） |
-| C2 | 流内 d_crc == 重算；`parseText → dumpText` 逐字节相等 |
-| C3 | **双跑**：两个独立游戏实例各捕一遍，文本逐字节相同（跨进程再跑一遍指纹也相同） |
-| C4 | 捕获的流喂回放器：executed == 流的绘制行，无 unsupported |
-| C5 | 同一流回放两遍，逐帧像素 CRC 相同 |
-| C6 | **不静默丢**：场景里 v0 不支持的 Graphics 必须进 unsupported，且 unsupported 里只有它 |
+捕获验收验的不是"流能生成"，是生成的**可信**：C1 逐帧捕获行 == **独立手算**期望
+（与捕获器零共享；含 45° 旋转用例）；C2 流内 d_crc == 重算、parse→dump 逐字节；
+C3 双实例双跑逐字节；C4 捕获的流喂回放器逐行对账；C5 同流回放两遍像素 CRC 稳定；
+C6 **不静默丢**——v0 不支持的 Graphics 必须进 unsupported，且 unsupported 里只有它。
 
 产出另经主仓库工具交叉验证（零改动）：`python tools/fr_lint.py` 全绿、`fr_check.py` OK、
-`fr_dump.py --geo` 派生的屏幕矩形正确。
+`fr_dump.py --geo`（含 `--geo` 判据，规格 §7.1）派生的四角/边长/正交残差正确。
+
+### 旋转行的精度边界（实测，勿当 bug）
+
+`SubmitterQuad` 的 quad 是 `Float32Array`，四角是**乘完尺寸之后**才舍入的，相对误差被
+尺寸放大——4×2 的图旋转后宽度读作 `4.000004`，反推 `sx=1.000001`。所以旋转行的
+`sx/sy` 在 `%.6f` 第 6 位带 ~1e-6 噪声，本仓验收对该行用 2e-6 容差（其余字段仍逐字节比）。
+试过优先取参数里的变换节点 `matrix` 但否决了：容器子图那笔的参数里那个 matrix 是**父容器
+的局部矩阵**（算出的 x 多出容器偏移），而顶层对象又没有 matrix——quad 是唯一始终等于
+最终屏幕几何的来源。
 
 ## 真实靶子冒烟（`test/smoke.html`）
 
@@ -59,9 +96,7 @@ FR_QUERY=game=snowmen&debug=1 ...                       # 附逐帧物理/tween 
 
 退出码只有两条硬不变量：**不许静默丢**、**写了独立期望的靶子必须对上**。测量数字只打印。
 
-### 量到的结果（2026-11-28，Phaser 4.2.1 + 无头 Edge + WebGL）
-
-| 靶子 | 形态 | 100/120 帧出行 | 静默丢 | 独立期望 |
+| 靶子 | 形态 | 120 帧出行合计 | 静默丢 | 独立期望 |
 |---|---|---|---|---|
 | Breakout | 单文件、atlas 帧（砖 60+球+拍）、arcade 物理、指针 | draw 7359（全部） | 0 | **前 36 帧逐行零失配**，资产行与 atlas JSON 逐行相等 |
 | Stacker | 图片 + 带阴影文字 + Rectangle + Grid | draw 240 / print 410 / rect 590 | 0（Grid 120 个对象已登记） | 未写（只测量） |
@@ -69,33 +104,7 @@ FR_QUERY=game=snowmen&debug=1 ...                       # 附逐帧物理/tween 
 
 三条流都过主仓 `fr_lint` / `fr_check` 零改动。
 
-### 这轮暴露的洞（都已修）
-
-- **atlas 切片**：真游戏的图几乎全是 atlas 帧（Breakout 100%、Snowmen 全部精灵）。
-  现在发 `asset quad`（LÖVE `newQuad(x,y,w,h,sw,sh)` 同义），锚点按 cut 尺寸与 trim
-  偏移换算。Phaser 4 的帧字段口径（`Frame.setSize`/`setTrim` 源码）：`cutX/Y/Width/Height`
-  = 源图矩形，`x/y` = trim 偏移，`width/height` = **裁后**尺寸，未裁尺寸只在 `data.sourceSize`。
-- **一个对象多笔绘制**（Grid 每帧 125 次节点调用、Graphics 一整条路径）：按对象计而不是
-  按节点调用计，否则缺口被放大 150 倍。
-- **渲染节点清单不全**（Snowmen 的 Shader 走的节点不在清单里 → 一笔都没登记）：改成
-  **对象层对账**——每帧记录走过 `renderWebGLStep` 的对象，帧末凡既没出行也没登记的
-  一律登记 `渲染节点未覆盖`。静默丢从此结构上不可能，不依赖枚举节点。
-
-### 还没做到的：跨运行逐字节相同
-
-捕获器能保证"一帧里画了什么"记对（上面全部为证），但**真游戏两次运行产出相同的流**
-还要游戏自身与环境配合，这轮量出三个坑（都记在 `src/stepper.mjs` 与计划文档里）：
-
-1. 游戏的随机源（`Phaser.Math.Between` 底层就是全局 `Math.random`）→ 冒烟页把
-   `Math.random` 换成 `mulberry32(seed)`，`FR_QUERY=seed=random` 可关；
-2. **TweenManager 用墙钟**（`Date.now` 攒 gap 才 tick）→ 虚拟钟同时虚拟 `Date.now`；
-3. **delta 不是常数**（`k×STEP` 的相邻差差几个 ulp）+ 物理固定步进的严格浮点比较
-   → 钉 `lastTime` 让 delta 恒等，并把物理累加器归零。
-
-这三条修完后仍偶发不一致（同一指纹重复出现、间歇性离群），差异落在物理位置的末位到
-几十像素（取决于跑过多少帧相位），源头是**资产异步加载期间场景已经跑过可变帧数**。
-彻底解决要把"加载"与"推进"彻底分离（或让游戏提供确定性入口），不在 v0.1 范围内——
-这里如实登记，不声称真游戏逐字节可复现。
+## 捕获怎么挂（实测结论，不是猜的）
 
 Phaser 4 的渲染是**渲染节点图**（`renderer.renderNodes._nodes`），节点**按类型共享实例**。
 探针与数据在主仓 `docs/probes/phaser/` 与 `docs/plans/2026-11-27-multi-frontend-phaser.md`。
@@ -106,40 +115,46 @@ Phaser 4 的渲染是**渲染节点图**（`renderer.renderNodes._nodes`），�
 - quad 角序（实测）：左上 → 左下 → 右下 → 右上。
 - 帧步长：虚拟时钟五步配方（`src/stepper.mjs` 头注释），每拍 delta 恒等、墙钟同步虚拟化。
 
-## v0.1 捕获的覆盖
+冒烟暴露过三个洞，都已修：① atlas 切片是真游戏的主面 → 发 `asset quad`（Phaser 4 帧字段
+口径按 `Frame.setSize`/`setTrim` 源码：`cutX/Y/W/H` = 源图矩形、`x/y` = trim 偏移、
+`width/height` = **裁后**尺寸、未裁尺寸只在 `data.sourceSize`）；② 一个对象多笔绘制按
+**对象**计而非按节点调用计（Grid 每帧 125 次 `FillRect`，按节点计会把缺口放大 150 倍）；
+③ 渲染节点清单不可穷举 → **对象层对账**：每帧记录走过 `renderWebGLStep` 的对象，帧末
+凡既没出行也没登记的一律登记 `渲染节点未覆盖`——静默丢从此结构上不可能。
+
+## 捕获的覆盖
 
 | 行 | 来源 | 备注 |
 |---|---|---|
 | `clear` | `game.config.backgroundColor` | 每帧第一行；Phaser Color 的 r/g/b/a 都是 0–255（实测） |
 | `draw` | Image / Sprite | 整帧与 atlas 帧都支持：帧 ≠ 源图时发 `asset quad`；**旋转支持**（从 quad 四角按主仓规范 §7.1 / D18 分解出 `rot/sx/sy`）；剪切/退化不近似，发 `err` |
-| `print` | Text | 字体尺寸 = style.fontSize；颜色 = style.color；带 tint 拒绝 |
+| `print` | Text | 字体尺寸 = style.fontSize；颜色 = style.color；多行 `\n` 原样进文本。**装饰未捕获**（见"已知缺口"） |
 | `rect` 0 | Rectangle 填充 | `FillRect` 节点的 quad |
 | `rect` 1 | Rectangle 描边 | `StrokePath` 节点的**变换矩阵**（平移 = 屏幕中心、a/d = 有效缩放）+ 对象宽高；该节点的 quad 是上一个对象的（过期），不能用 |
 
 不支持的**不静默丢**（三道闸）：绘制时拒绝的进 `unsupported`；**同时 `err` 写进流**
 （`err "draw:unsupported …"`，每帧每类一行——缺口只留在进程内集合里，流本身就看不出
-这一笔丢了，判据也就无从发现）；帧末在**对象层对账**，渲染过却既没出行也没登记的对象
-一律登记 `渲染节点未覆盖`。Graphics 路径、Shader、相机底色（`FillCamera`）都在此类。
-验收据此判 FAIL——"已知"不等于"放行"。
+这一笔丢了，判据也就无从发现）；帧末**对象层对账**兜底。Graphics 路径、Shader、
+相机底色（`FillCamera`）都在此类。验收据此判 FAIL——"已知"不等于"放行"。
 
-**旋转的精度边界（实测，勿当 bug）**：`SubmitterQuad` 的 quad 是 `Float32Array`，四角是
-**乘完尺寸之后**才舍入的，相对误差被尺寸放大——4×2 的图旋转后宽度读作 `4.000004`，反推
-`sx=1.000001`。所以旋转行的 `sx/sy` 在 `%.6f` 第 6 位带 ~1e-6 噪声，本仓验收对该行用 2e-6
-容差（其余字段仍逐字节比）。试过优先取参数里的变换节点 `matrix` 但否决了：容器子图那笔
-的参数里那个 matrix 是**父容器的局部矩阵**（算出的 x 多出容器偏移），而顶层对象又没有
-matrix——quad 是唯一始终等于最终屏幕几何的来源。
-
-`s_crc` 固定记 0：FR 里它是 Lua 堆状态根的 CRC，浏览器侧没有 Lua 堆——如实说明，不是假装算过。
-`d_crc` 是真算的。资产载荷是 1 字节占位、尺寸是真的（浏览器里读回像素是另一件事，回放器按声明尺寸合成纹理）。
+`s_crc` 固定记 0：FR 里它是 Lua 堆状态根的 CRC，浏览器侧没有 Lua 堆——如实说明，不是
+假装算过。`d_crc` 是真算的（只算绘制行，`err` 属 log 段不进）。资产载荷是 1 字节占位、
+尺寸是真的（浏览器里读回像素是另一件事，回放器按声明尺寸合成纹理）。
 
 ## 已知缺口（用了就判 FAIL）
 
-- **回放 `scissor` 不生效**：Phaser 4 WebGL 下对象级 `setMask` 是空操作，相机级遮罩会改渲染分层。
-  `npm run test:known-gaps` 跑全 op 流会因此红，修好它这条才会绿。
+- **回放 `scissor` 不生效**：Phaser 4 WebGL 下对象级 `setMask` 是空操作，相机级遮罩会改
+  渲染分层。`npm run test:known-gaps` 跑全 op 流会因此红，修好它这条才会绿。
+- **文字装饰未捕获**：`shadowFill`（Stacker 全部标题都带）、描边 `strokeThickness`、
+  `align ≠ left`、`wordWrap` 在 FR 的 `print` 行里没有对应参数——现在折进无装饰的
+  `print` 行且**没有登记**，与 D18"剪切必须留痕"同族的问题，待按同一条纪律补
+  （无 blur 阴影可展开成第二条 print；无等价表达的发 `err`）。
+- **Graphics 路径**（fill/stroke → line/poly/circle/arc/points）、旋转的对象级行为已支持、
+  相机底色（`FillCamera`）：登记为 unsupported。
 
-## v0 的格式范围（有意收窄）
+## 格式范围（有意收窄）
 
-| 项 | v0 | 说明 |
+| 项 | 现状 | 说明 |
 |---|---|---|
 | canonical 文本 `.fr` | ✅ | 读与写都支持 |
 | `.frb` 二进制容器 | ❌ | 只做文本；要二进制让主仓库生成器补字节层 |
@@ -147,29 +162,53 @@ matrix——quad 是唯一始终等于最终屏幕几何的来源。
 | `:px` 紧凑档（短名/省略） | ❌ | 先用主仓库 `fr_prec` 转 full 再进 |
 | 帧间增量（`CP`/`SET`/`INS`/`DEL`/`MOVE`/`PLACE`/`POSE`/`ENTER`/`EXIT`） | 只识别不展开 | 需展开器；conformance 会报"不展开"并跳过该帧的 CRC |
 
-## 文件与来源（重要：哪些不能手改）
+## 已验证 / 未验证
 
-| 文件 | 来源 | 能改吗 |
-|---|---|---|
-| `src/fr_table.mjs` | **生成物**：主仓库 `python -m tools.fr_gen.gen_js` 从 `tables/cmd.tbl` 生成 | ❌ 改表后重生成 |
-| `src/codec.mjs` | 手写**单一真源**在主仓库 `render/js/codec.mjs`，同步而来 | ❌ 去主仓库改 |
-| `src/conformance.mjs` | 同上（主仓库 `render/js/conformance.mjs`） | ❌ 同上 |
-| `test/golden/*.fr` | 主仓库 `tests/golden/` 的副本 | ❌ 同上 |
-| `src/session.mjs` `src/stepper.mjs` `src/capture.mjs` `src/replay.mjs` `test/*` | 本仓自有 | ✅ |
+**已验证**（Windows x64 + 无头 Edge + WebGL，Phaser 4.2.1）：
 
-`src/` 下那三个文件与主仓库**逐字节相同**，由生成器在 `../phaser-fr/src/` 在场时
-自动同步。所以：**不要在本仓改它们**——下次同步会被覆盖，而且你在改一个
-"两端必须一致"的东西。
+- `npm test` 四段全绿（2026-11-28，提交 `72ecfc6`；捕获验收 8 条、语义 11 条、golden 逐行一致）
+- 真实靶子冒烟：Breakout 前 36 帧与独立手算期望逐行零失配、三靶子零静默丢（数字见上表）
+- 主仓交叉验证：三条冒烟流 + 捕获流过 `fr_lint` / `fr_check` / `fr_dump --geo` 零改动
+- 确定性（本仓自搭场景）：双实例双跑逐字节相同，跨进程两次启动流指纹相同
+- 主仓全量 pytest 203 项通过（含 `fr_check --geo`、旋转判据负例）
 
-## 为什么要有跨实现验收
+**未验证 / 已知不成立**：
 
-FR 的判据体系建立在"两端对同一份流理解完全一致"之上。如果 JS 侧把 `11.000020`
-读成 `11.00002`、或把 `-0.0` 渲染成 `0.000000`，判据就会在没人注意的地方漂移。
-`conformance.mjs` 就是防这个的闸：它拿主仓库产的 golden 流，逐行 round-trip、
-逐帧重算 CRC。
+- **真游戏跨运行逐字节相同**——已量出三个坑并修（随机源、TweenManager 墙钟、物理固定
+  步进的浮点严格比较，见 `src/stepper.mjs`），但资产异步加载期间场景已跑过可变帧数，
+  仍偶发不一致。要把"加载"与"推进"彻底分离才治根，不在当前范围
+- Chromium 系之外的浏览器；WebGL 之外的渲染器（捕获钩子挂在 WebGL 渲染节点图上）
+- `:px` 档、`.frb`、帧间增量的展开（格式范围见上表）
+- 回放 `scissor`、文字装饰、Graphics 路径（见"已知缺口"）
 
-这条闸本身验过能红（不是摆设）：改一个坐标值 → 报 `d_crc X ≠ 重算 Y`；
-少写一位小数 → 报 `round-trip 不一致` 并打出原文与回渲染的差异。
+**性能特征**：捕获只是行构造 + 每帧一次 CRC，通道实测不是瓶颈（构造 ~368k 行/秒，
+见主仓计划文档"通道选择"）；回放每帧全量重建显示列表，长流慢但不崩。`npm test`
+四段合计约 1 分钟。
+
+## 目录
+
+```
+src/
+  fr_table.mjs        命令表数据面（生成物，勿手改）
+  codec.mjs           行级编解码（手写单源在主仓 render/js/，同步而来，勿在本仓改）
+  conformance.mjs     跨实现验收（同上）
+  session.mjs         会话封装（本仓自有，与 Python fr_session.py 同口径）
+  capture.mjs         捕获器：渲染节点图 → FR 行
+  replay.mjs          回放器：FR 行 → Phaser 显示对象
+  stepper.mjs         虚拟时钟步进器（五步配方）
+test/
+  run.mjs             零依赖无头浏览器驱动（FR_QUERY / FR_STREAM_OUT / FR_BROWSER）
+  capture.html        捕获验收 8 条
+  replay.html         回放对账验收
+  semantics.html      回放器语义验收 11 条
+  smoke.html          真实靶子冒烟（测量报告）
+  smoke/              三个官方示例游戏的原样拷贝
+  golden/             主仓 golden 流副本
+```
+
+`fr_table.mjs` / `codec.mjs` / `conformance.mjs` 与主仓库**逐字节相同**，由生成器在
+`../phaser-fr/src/` 在场时自动同步。**不要在本仓改它们**——下次同步会被覆盖，而且你在改
+一个"两端必须一致"的东西。
 
 ## 与主仓库的分工（硬边界）
 
@@ -178,6 +217,9 @@ FR 的判据体系建立在"两端对同一份流理解完全一致"之上。如
   **本仓不得自建判据方言**——本仓产出的流直接喂主仓库的工具，格式相同，工具零改动。
 - **本仓只做两件事**：从 Phaser 捕获成流、把流回放进 Phaser。
 
+主仓库那边日常用的：`python tools/fr_dump.py <流> [--geo]` 看内容、`fr_check <流> <判据> [--geo]`
+跑判据、`fr_diff` 定位回归。详见主仓库 `docs/fr-agent-guide.md`。
+
 ## 上手
 
 ```bash
@@ -185,21 +227,6 @@ git clone git@github.com:wangeek/phaser-fr.git
 cd phaser-fr
 npm test                      # 不需要 npm install：零依赖；要有 Edge/Chrome（或设 FR_BROWSER）
 ```
-
-在自己的游戏里捕获（浏览器侧）：
-
-```js
-import { Capture } from "./src/capture.mjs";
-import { makeStepper, STEP_MS } from "./src/stepper.mjs";
-const st = await makeStepper(game);          // 停 rAF，钉虚拟时钟
-const cap = new Capture(game, { seed: 1 });  // 须在首帧渲染前 install
-cap.install();
-for (let k = 0; k < N; k++) { cap.beginFrame(k); st.step(); cap.endFrame(STEP_MS / 1000); }
-const text = cap.toText();                   // canonical .fr；cap.unsupported 里有没覆盖的东西
-```
-
-主仓库那边需要的：`python tools/fr_dump.py <流>` 看内容、`fr_check` 跑判据、
-`fr_diff` 定位回归。详见主仓库 `docs/fr-agent-guide.md`。
 
 ## 相关仓库
 
