@@ -1,4 +1,72 @@
-# phaser-fr —— Phaser 的 FR 帧流捕获与回放前端
+# phaser-fr
+
+**English** · [中文](#中文)
+
+> **The FR port to Phaser 4** (web 2D) — capture Phaser games into FR frame streams, replay FR streams back into Phaser. Not a standalone format: the protocol source of truth, criteria tooling and docs live in the main repository **[wangeek/AgentLove2d](https://github.com/wangeek/AgentLove2d)**; streams produced here feed its Python tools (`fr_lint` / `fr_check` / `fr_dump --geo`) **unchanged**.
+
+FR (*Frame Record*) is a deterministic, checksummed text stream (`.fr`) recording what a game drew each frame — draw calls with positions, scales, rotations and colors — so game behavior can be verified with text tools (diff / grep / assertions) instead of screenshots.
+
+## What it does
+
+- **Capture**: hook Phaser 4's render-node graph and record what each frame actually drew (`clear` / `draw` incl. rotation & atlas quads / `print` / `rect`) into canonical FR streams
+- **Replay**: read an FR stream and redraw it with Phaser (11 ops)
+
+```js
+import { Capture } from "./src/capture.mjs";
+import { makeStepper, STEP_MS } from "./src/stepper.mjs";
+const st = await makeStepper(game);          // freeze rAF, pin the virtual clock (see stepper.mjs)
+const cap = new Capture(game, { seed: 1 });  // install before the first rendered frame
+cap.install();
+for (let k = 0; k < N; k++) { cap.beginFrame(k); st.step(); cap.endFrame(STEP_MS / 1000); }
+const text = cap.toText();                   // canonical .fr
+```
+
+For a deterministic game (seeded RNG, no wall-clock reads), the draw rows of two captures are **byte-identical** — "what the game drew" becomes something diff, grep and anchor-line assertions can answer.
+
+## Acceptance
+
+```bash
+npm test                  # conformance / semantics / replay / capture
+npm run test:known-gaps   # full-op replay: red due to scissor (by design, see gaps)
+```
+
+Zero npm dependencies (pure ESM, `node >= 18`); needs a headless Chromium-family browser. Phaser 4.2.1 is fetched once from jsDelivr and cached.
+
+- **conformance**: JS codec vs main-repo golden streams — byte-exact round-trip, per-frame d_crc recomputation
+- **capture (8 criteria)**: captured rows == **independently hand-computed** expectations (incl. a 45° rotation case), double-run byte-identical, replay cross-check, pixel-CRC stability, **no silent drops**
+- **Real-game smoke**: three official Phaser example games (Breakout / Stacker / Snowmen Attack) copied verbatim — zero silent drops; Breakout's first 36 frames match hand-computed expectations line-by-line
+
+Captured streams cross-validate against the main repo's tools with zero changes: `fr_lint` green, `fr_check` OK, `fr_dump --geo` corner/edge-length/orthogonality correct (spec §7.1).
+
+## Coverage & known gaps
+
+| Row | Source | Notes |
+|---|---|---|
+| `clear` | `game.config.backgroundColor` | first row of every frame |
+| `draw` | Image / Sprite | full frames & atlas frames (`asset quad`); **rotation supported** (decomposed from quad corners per spec §7.1 / D18); shear/degenerate → `err`, never silently approximated |
+| `print` | Text | size = style.fontSize, color = style.color, `\n` kept. **Decorations not captured** (see gaps) |
+| `rect` 0 | filled Rectangle | quad from the `FillRect` node |
+| `rect` 1 | stroked Rectangle | transform **matrix** of the `StrokePath` node + object size (its quad is stale — belongs to the previous object) |
+
+Unsupported things are **never silently dropped** (three gates): rejected at draw time into `unsupported`, **also written into the stream as `err` rows**, and an object-level reconciliation at frame end catches anything rendered but neither emitted nor recorded. Graphics paths, Shader, camera background color all land here — acceptance fails on them ("known" does not mean "excused").
+
+Known gaps: replay `scissor` (Phaser 4 WebGL limitation; used = FAIL by design), text decorations (`shadowFill` / stroke / align / wordWrap have no FR `print` equivalent), Graphics paths, `:px` / `.frb` / delta expansion (text `.fr` full profile only).
+
+One measured precision note: the quad is a `Float32Array` rounded *after* scaling, so a rotated 4×2 image reads `4.000004` wide → `sx=1.000001` — rotated rows carry ~1e-6 noise in the 6th decimal (acceptance uses a 2e-6 tolerance on those rows only). Details in the Chinese section.
+
+## Verified / not verified
+
+**Verified** (Windows x64, headless Edge + WebGL, Phaser 4.2.1): `npm test` four stages green; real-game smoke with zero silent drops and Breakout expectations line-exact; main-repo cross-validation with zero tool changes; deterministic double-runs byte-identical on the built-in scene; main repo's 203 pytest items green.
+
+**Not verified / known not to hold**: byte-identical streams across runs of a *real* game — three causes measured and mitigated (game RNG, TweenManager wall clock, physics fixed-step strict float compare; see `src/stepper.mjs`), but async asset loading advances scenes by a variable frame count, so occasional drift remains; browsers outside the Chromium family; non-WebGL renderers.
+
+Family: main repo [AgentLove2d](https://github.com/wangeek/AgentLove2d) (protocol truth, Python tools, criteria, docs) · LÖVE-side host [love-fr](https://github.com/wangeek/love-fr). License: this repo's own code MIT; protocol & generated artifacts follow the main repo.
+
+---
+
+# 中文
+
+[English](#phaser-fr) · **中文**
 
 > **这是 FR 工具链的 web 前端（宿主 = [Phaser](https://phaser.io) 4），不是独立格式。**
 > FR 是什么、流长什么样、判据怎么写、工具族怎么用，都以主仓库
@@ -9,32 +77,6 @@
 
 FR 的思路一句话：**在引擎边界把"这一帧画了什么"记成文本行，用符号比较代替看图**——
 于是"改一处代码有没有改坏"可以用 diff 和断言回答，而不用截图猜。
-
-## English
-
-**phaser-fr** is the **FR port to Phaser 4** (web 2D). FR (*Frame Record*) is a deterministic,
-checksummed text stream (`.fr`) that records what a game drew each frame — draw calls with
-positions, scales, rotations and colors — so game behavior can be verified with text tools
-(diff / grep / assertions) instead of screenshots. This repo provides both directions:
-
-- **Capture**: hook Phaser 4's render-node graph and record what each frame actually drew
-  (`clear` / `draw` incl. rotation & atlas quads / `print` / `rect`) into canonical FR streams
-- **Replay**: read an FR stream and redraw it with Phaser (11 ops)
-
-The protocol truth (command table) and all criteria tooling live in the main repository
-**[wangeek/AgentLove2d](https://github.com/wangeek/AgentLove2d)** — streams produced here feed
-its Python tools (`fr_lint` / `fr_check` / `fr_dump`) **unchanged**. The LÖVE-side engine host
-is [wangeek/love-fr](https://github.com/wangeek/love-fr).
-
-```bash
-npm test        # four-stage acceptance; zero npm deps; needs a headless Chromium-family browser
-```
-
-Status and known gaps are documented in the Chinese sections below (v0.2: acceptance green;
-three official Phaser example games smoke-tested with zero silent drops; replay `scissor` is a
-known gap that fails criteria by design).
-
----
 
 ## 它做什么
 
