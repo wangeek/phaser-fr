@@ -10,6 +10,30 @@
 FR 的思路一句话：**在引擎边界把"这一帧画了什么"记成文本行，用符号比较代替看图**——
 于是"改一处代码有没有改坏"可以用 diff 和断言回答，而不用截图猜。
 
+## English
+
+**phaser-fr** is the **FR port to Phaser 4** (web 2D). FR (*Frame Record*) is a deterministic,
+checksummed text stream (`.fr`) that records what a game drew each frame — draw calls with
+positions, scales, rotations and colors — so game behavior can be verified with text tools
+(diff / grep / assertions) instead of screenshots. This repo provides both directions:
+
+- **Capture**: hook Phaser 4's render-node graph and record what each frame actually drew
+  (`clear` / `draw` incl. rotation & atlas quads / `print` / `rect`) into canonical FR streams
+- **Replay**: read an FR stream and redraw it with Phaser (11 ops)
+
+The protocol truth (command table) and all criteria tooling live in the main repository
+**[wangeek/AgentLove2d](https://github.com/wangeek/AgentLove2d)** — streams produced here feed
+its Python tools (`fr_lint` / `fr_check` / `fr_dump`) **unchanged**. The LÖVE-side engine host
+is [wangeek/love-fr](https://github.com/wangeek/love-fr).
+
+```bash
+npm test        # four-stage acceptance; zero npm deps; needs a headless Chromium-family browser
+```
+
+Status and known gaps are documented in the Chinese sections below (v0.2: acceptance green;
+three official Phaser example games smoke-tested with zero silent drops; replay `scissor` is a
+known gap that fails criteria by design).
+
 ---
 
 ## 它做什么
